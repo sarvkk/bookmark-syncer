@@ -8,10 +8,7 @@ import {
 } from "@syncer/sync";
 import { isRootId, newId, type CreatePayload, type SyncOperation } from "@syncer/shared";
 import { expectEvent } from "./loop-guard";
-import {
-  MAX_DEFERRED_ATTEMPTS,
-  type SyncState,
-} from "./storage";
+import type { SyncState } from "./storage";
 import { kindOf as classifyNode } from "./tree-mirror";
 
 class DependencyMissing extends Error {}
@@ -148,8 +145,13 @@ async function deleteEffect(
     for (const child of node.children ?? []) check(child);
   }
   for (const child of root.children ?? []) check(child);
-  if (classifyNode(root) === "folder") await browser.bookmarks.removeTree(browserId);
-  else await browser.bookmarks.remove(browserId);
+  // A rejected offline addition may still live inside a remotely deleted
+  // folder. Keep the browser copy intact and detach it from the deleted IDs.
+  const protectedIds = new Set(state.rejectedOps.map(op => op.entityId));
+  if (!removedGlobals.some(id => protectedIds.has(id))) {
+    if (classifyNode(root) === "folder") await browser.bookmarks.removeTree(browserId);
+    else await browser.bookmarks.remove(browserId);
+  }
 
   for (const globalId of removedGlobals) {
     state.deletedIds[globalId] = true;
@@ -286,8 +288,4 @@ export async function adoptExistingBookmarks(state: SyncState, userId: string, d
   }
 
   return { adoptedCount };
-}
-
-export function deferredLimitReached(attempts: number): boolean {
-  return attempts >= MAX_DEFERRED_ATTEMPTS;
 }

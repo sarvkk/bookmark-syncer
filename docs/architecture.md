@@ -78,7 +78,7 @@ Deterministic engine rules (`packages/sync/src/engine.ts`, unit-tested):
 | folder DELETE | cascades to entire subtree |
 | concurrent MOVEs | both applied in seq order; final position = later op's request clamped into range |
 | move folder into own descendant | rejected (`cycle`) |
-| out-of-order arrival | engine returns `deferred`; caller retries once dependencies exist, with a dead-letter cap |
+| out-of-order arrival | engine returns `deferred` and the extension retains the ordered remainder of the page |
 | positions | dense indices over live siblings; insertion shifts later siblings |
 
 Because application is a pure function of `(tree, op)` and the op order is
@@ -92,11 +92,13 @@ loading only the required slice of state (parent chain, sibling sets,
 subtree). The operation log is authoritative; the table is a derived view
 that serves the development dashboard.
 
-**Consistency note:** the Neon HTTP driver has no interactive transactions,
-so "append to log" and "apply to table" are separate statements. A crash
-between them leaves the table stale but the log complete — replay converges,
-and pushes acknowledge accordingly. Tightening this into a transaction is a
-known follow-up (swap driver or use a proxy).
+Each push takes a row lock on the account before assigning sequence numbers.
+The log and bookmark rows commit in one PostgreSQL transaction per batch.
+A database failure rolls back the batch, so clients can retry it unchanged.
+Neon pushes use a request-scoped WebSocket connection for interactive
+transactions. Other Neon queries continue over HTTP. An exact retry of a
+pre-transaction UUID claim can restore a missing row when its parent is
+still valid. Retries leave existing rows and tombstones untouched.
 
 The server uses the authenticated device row's platform to scope bookmarks
 and operations by `(user_id, library)`. Pairing records the adapter once.
@@ -139,8 +141,20 @@ still require reconciliation.
 
 Extension-local storage contains the API origin, user and device IDs,
 device bearer, root and entity mappings, tombstone IDs, cursor, pending local operations,
-deferred remote operations, merge flag, status and retry time. Only local
+rejected local operations, deferred remote operations, merge flag, status and retry time. Only local
 operations enter push. Alarms retry every minute subject to backoff.
+
+The extension saves each pull page and its cursor together before applying it.
+On a failed browser write it rebuilds the mirror and retries once. If that
+fails, the next cycle resumes at the failed operation before pulling more.
+Later edits cannot overtake that write.
+
+The extension sets aside explicitly rejected uploads and reports their count.
+They remain in local storage for manual recovery and do not block other uploads
+or downloads. If a remote deletion covers a rejected change, the extension
+keeps the local subtree and removes its sync mappings. Back up that copy and
+recreate wanted items under a synced folder. Network failures leave the
+outgoing batch queued for retry.
 
 ## 7. Authentication
 
@@ -168,7 +182,6 @@ Legacy unprefixed hashes and user-bearer endpoints work only in isolated dev mod
 
 ## 9. Known limitations / roadmap
 
-* No transactions between log append and canonical apply (see §4).
 * Pull replays full history from cursor 0 on first sync; fine for personal
   use, snapshot bootstrap is a future optimization.
 * No end-to-end encryption yet (roadmap item).

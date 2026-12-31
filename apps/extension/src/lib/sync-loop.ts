@@ -1,16 +1,15 @@
-import type { SyncOperation } from "@syncer/shared";
-import { buildMirrorTree, type MirrorBuildResult } from "./tree-mirror";
+import { buildMirrorTree } from "./tree-mirror";
 import { pullOperations, pushOperations, pairDevice, ApiError } from "./api-client";
-import { mergeLiveTree, adoptExistingBookmarks, applyRemoteOperation, deferredLimitReached } from "./applier";
+import { mergeLiveTree, adoptExistingBookmarks, applyRemoteOperation } from "./applier";
 import { getBrowserAdapter } from "../adapters";
 import { serialize, resetAppliedTracking } from "./loop-guard";
 import { hasPendingTabs, loadState, defaultState, DEFAULT_API_URL, connected, saveState, updateState, type SyncState } from "./storage";
-import { applyOperation, createEmptyTree, type Tree } from "@syncer/sync";
+import { applyOperation, createEmptyTree } from "@syncer/sync";
 
 const PULL_PAGE_LIMIT = 200;
 const PULL_PAGE_SAFETY = 25;
 
-// Keep Neon HTTP subrequests bounded per Worker invocation.
+// Bound the size of each server transaction.
 const PUSH_BATCH = 5;
 
 export interface CycleResult {
@@ -90,17 +89,16 @@ async function cycle(options: CycleOptions): Promise<CycleResult> {
     if (initialState.merging) await initialMerge(initialState);
     pushed = await pushPending();
 
-    const pullOutcome = await pullAndApply();
-
+    pulled = await pullAndApply();
+    const rejected = (await loadState()).rejectedOps.length;
+    const error = rejected ? `${rejected} rejected changes kept locally. Review and back up your bookmarks.` : undefined;
     await updateState((current) => {
-      current.status = "idle";
+      current.status = error ? "error" : "idle";
       current.lastSyncAt = Date.now();
       current.nextAttemptAt = undefined;
-      if (pullOutcome.error) current.lastError = pullOutcome.error;
+      current.lastError = error;
     });
-
-    pulled = pullOutcome.pulled;
-    return { ok: !pullOutcome.error, error: pullOutcome.error, pushed, pulled };
+    return { ok: !error, error, pushed, pulled };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const retryable = error instanceof ApiError && (error.status === 0 || error.status >= 500);
@@ -135,33 +133,20 @@ async function pushPending(): Promise<number> {
     if (response.results.some(result => !expected.delete(result.operationId)) || expected.size) {
       throw new Error("Invalid upload acknowledgement");
     }
-    const acked = new Set<string>();
-    const rejected = new Set<string>();
-
-    for (const result of response.results) {
-      if (result.status === "rejected") {
-        rejected.add(result.operationId);
-        console.warn("operation rejected:", result.reason);
-      } else {
-        acked.add(result.operationId);
-        totalPushed += 1;
-      }
-    }
-
-    state.pendingOps = state.pendingOps.filter((op) => !acked.has(op.operationId));
+    // Rejections are terminal validation failures. Keep them for recovery
+    // without blocking subsequent batches or the pull phase.
+    const rejected = new Set(response.results.filter(r => r.status === "rejected").map(r => r.operationId));
+    state.rejectedOps.push(...batch.filter(op => rejected.has(op.operationId)));
+    state.pendingOps = state.pendingOps.slice(batch.length);
+    totalPushed += batch.length - rejected.size;
     await saveState(state);
-    if (rejected.size || !acked.size) throw new Error("Upload rejected. Pending changes retained.");
   }
 
   return totalPushed;
 }
 
-interface PullOutcome {
-  pulled: number;
-  error?: string;
-}
-
-async function pullAndApply(): Promise<PullOutcome> {
+async function pullAndApply(): Promise<number> {
+  await drainDeferred();
   let cursorState = await loadState();
   let cursor = cursorState.lastCursor;
   let pulledTotal = 0;
@@ -180,73 +165,44 @@ async function pullAndApply(): Promise<PullOutcome> {
 
     const state = await loadState();
     if (!response.operations.length) break;
-    const mirror = await buildMirrorTree(state);
+    // Checkpoint the cursor with the entire ordered page. A browser failure
+    // leaves the failed operation and its successors together across restarts.
+    state.deferredOps = response.operations.map(operation => ({ operation, attempts: 0 }));
+    state.lastCursor = cursor = response.cursor;
+    await saveState(state);
+    await drainDeferred();
+    pulledTotal += response.operations.length;
+    if (!response.hasMore) break;
+    cursorState = await loadState();
+  }
+  return pulledTotal;
+}
 
-    for (const op of response.operations) {
-      // Replay our own writes in sequence too. A concurrent earlier remote
-      // UPDATE or MOVE may otherwise overwrite the later local winner.
-      if (op.deviceId === state.deviceId && op.type === "CREATE") continue;
-      if (op.deviceId === state.deviceId && !state.idToBrowser[op.entityId]) continue;
-
+async function drainDeferred(): Promise<void> {
+  const state = await loadState();
+  if (!state.deferredOps.length) return;
+  let { tree } = await buildMirrorTree(state);
+  while (state.deferredOps.length) {
+    const entry = state.deferredOps[0]!;
+    const op = entry.operation;
+    const own = op.deviceId === state.deviceId;
+    if (!own || (op.type !== "CREATE" && state.idToBrowser[op.entityId])) {
       try {
-        const outcome = await applyRemoteOperation(state, mirror.tree, op);
-        if (outcome === "deferred") {
-          bufferDeferred(state, op);
+        if (await applyRemoteOperation(state, tree, op) === "deferred") {
+          throw new Error("Missing bookmark dependency");
         }
       } catch {
-        // Browser errors can contain private URLs. Retry without logging them.
-        bufferDeferred(state, op);
+        // The engine mutates its mirror before browser writes complete.
+        // Retry once against the real tree, without exposing private URLs.
+        entry.attempts++;
+        await saveState(state);
+        if (entry.attempts > 1) throw new Error("Bookmark apply failed. Changes retained for retry.");
+        tree = (await buildMirrorTree(state)).tree;
+        continue;
       }
     }
-
-    cursor = response.cursor;
-    pulledTotal += response.operations.length;
-
-    await updateState((current) => {
-      current.lastCursor = Math.max(current.lastCursor, cursor);
-    });
-    cursorState = await loadState();
-
-    if (!response.hasMore) break;
+    state.deferredOps.shift();
   }
-
-  await retryDeferredOnce();
-  return { pulled: pulledTotal };
-}
-
-function bufferDeferred(state: SyncState, op: SyncOperation): void {
-  const existing = state.deferredOps.find((d) => d.operation.operationId === op.operationId);
-  if (existing) {
-    existing.attempts += 1;
-  } else {
-    state.deferredOps.push({ operation: op, attempts: 1 });
-  }
-}
-
-/**
- * Second pass after a full pull: dependencies that arrived later in the same
- * cycle are now visible locally.
- */
-async function retryDeferredOnce(): Promise<void> {
-  const state = await loadState();
-  if (state.deferredOps.length === 0) return;
-
-  const mirror: MirrorBuildResult = await buildMirrorTree(state);
-  const tree: Tree = mirror.tree;
-  // Keep the original queue intact until the whole pass succeeds.
-  const retry = [];
-  for (const deferred of state.deferredOps) {
-    const outcome = await applyRemoteOperation(state, tree, deferred.operation);
-    if (outcome === "deferred") {
-      deferred.attempts += 1;
-      if (!deferredLimitReached(deferred.attempts)) {
-        retry.push(deferred);
-      } else {
-        console.warn("dead-lettering deferred operation", deferred.operation.operationId);
-      }
-    }
-  }
-  state.deferredOps = retry;
   await saveState(state);
 }
 
@@ -260,7 +216,7 @@ export function connectAccount(code: string, deviceName: string): Promise<Connec
     try {
       const current = await loadState();
       if (current.paired && current.library) throw new Error("Already paired. Use the original API build.");
-      if (current.pendingOps.length || current.deferredOps.length) {
+      if (current.pendingOps.length || current.rejectedOps.length || current.deferredOps.length) {
         throw new Error("Legacy changes retained. Resolve them before pairing or use a clean profile.");
       }
       if (current.deviceId && await hasPendingTabs(current)) {

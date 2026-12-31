@@ -17,6 +17,7 @@ export interface SyncState {
   rootMapping: Record<string, string>;
   lastCursor: number;
   pendingOps: SyncOperation[];
+  rejectedOps: SyncOperation[];
   deletedIds: Record<string, true>;
   deferredOps: DeferredOperation[];
   idToBrowser: Record<string, string>;
@@ -33,7 +34,6 @@ export interface DeferredOperation {
   attempts: number;
 }
 
-export const MAX_DEFERRED_ATTEMPTS = 30;
 declare const __SYNC_API_URL__: string;
 export const DEFAULT_API_URL = typeof __SYNC_API_URL__ === "undefined" ? "http://localhost:8787" : __SYNC_API_URL__;
 
@@ -46,6 +46,7 @@ export function defaultState(): SyncState {
     rootMapping: {},
     lastCursor: 0,
     pendingOps: [],
+    rejectedOps: [],
     deletedIds: {},
     deferredOps: [],
     idToBrowser: {},

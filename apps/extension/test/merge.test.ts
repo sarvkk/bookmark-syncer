@@ -29,6 +29,8 @@ function event() {
   };
 }
 let failUpdates = false;
+let failNextUpdate = false;
+let deletedParent: string | undefined;
 const bookmarks = {
   onCreated: event(), onRemoved: event(), onMoved: event(), onChanged: event(),
   getTree: async () => [structuredClone(tree)],
@@ -41,6 +43,7 @@ const bookmarks = {
     return node;
   },
   async update(id: string, changes: { title: string }) {
+    if (failNextUpdate) { failNextUpdate = false; throw new Error("temporary"); }
     if (failUpdates) throw new Error("mock browser unavailable");
     Object.assign(find(id)!, changes);
     bookmarks.onChanged.fire(id, changes);
@@ -78,8 +81,13 @@ mock.module("../src/lib/api-client", () => ({
   },
   pushOperations: async (_auth: unknown, ops: SyncOperation[]) => {
     if (offline) throw new Error("offline");
-    log.push(...ops);
-    return { results: ops.map(({ operationId }) => ({ operationId, status: "applied" })) };
+    return { results: ops.map(op => {
+      if (op.type === "CREATE" && op.payload.parentId === deletedParent) {
+        return { operationId: op.operationId, status: "rejected", reason: "invalid-parent" };
+      }
+      log.push(op);
+      return { operationId: op.operationId, status: "applied" };
+    }) };
   },
 }));
 const { connectAccount, runSyncCycle } = await import("../src/lib/sync-loop");
@@ -241,4 +249,73 @@ test("legacy sync stays paused and re-pair cannot discard or resend mixed queues
   expect(fresh.deletedIds).toEqual({});
   expect(fresh.browserToId.a).not.toBe(entityId);
   expect(log.map(op => op.type)).toEqual(["CREATE"]);
+});
+
+async function pairedProfile() {
+  await resetState();
+  log.length = 0;
+  firefox = false;
+  tree = folder("0", [
+    { ...folder("1", [link("a", "start"), folder("f", [])]), folderType: "bookmarks-bar" },
+    { ...folder("2", []), folderType: "other" },
+  ]);
+  expect((await connectAccount("new", "Helium")).ok).toBe(true);
+  const state = await loadState();
+  const remote = { userId, deviceId: crypto.randomUUID(), timestamp: Date.now() };
+  function edit(title: string) {
+    log.push({ ...remote, operationId: crypto.randomUUID(), entityId: state.browserToId.a!,
+      type: "UPDATE", payload: { title } });
+  }
+  return { state, remote, edit };
+}
+
+test("a transient browser failure cannot replay an older title over the winner", async () => {
+  const { edit } = await pairedProfile();
+  edit("older");
+  edit("newer");
+  failNextUpdate = true;
+  expect((await runSyncCycle()).ok).toBe(true);
+  expect(find("a")?.title).toBe("newer");
+});
+
+test("a persistent failure retains the ordered page before fetching later edits", async () => {
+  const { state, edit } = await pairedProfile();
+  edit("first");
+  edit("second");
+  edit("third");
+  failUpdates = true;
+  try {
+    expect((await runSyncCycle()).ok).toBe(false);
+    expect(state.deferredOps).toHaveLength(2);
+    expect(state.lastCursor).toBe(log.length - 1);
+  } finally {
+    failUpdates = false;
+  }
+  await saveState(structuredClone(state));
+  expect((await runSyncCycle()).ok).toBe(true);
+  expect(find("a")?.title).toBe("third");
+  expect((await loadState()).deferredOps).toHaveLength(0);
+});
+
+test("rejected offline additions survive parent deletion and allow later pushes and pulls", async () => {
+  const { state, remote, edit } = await pairedProfile();
+  deletedParent = state.browserToId.f!;
+  try {
+    const local = await bookmarks.create({ parentId: "f", index: 0, title: "offline", url: "https://example.org/" });
+    log.push({ ...remote, operationId: crypto.randomUUID(), entityId: deletedParent, type: "DELETE", payload: {} });
+    edit("unrelated");
+    const result = await runSyncCycle();
+    expect(result.error).toContain("rejected");
+    expect(result.pulled).toBe(2);
+    expect(find("a")?.title).toBe("unrelated");
+    expect(find(local.id)?.title).toBe("offline");
+    expect(state.browserToId.f).toBeUndefined();
+    expect(state.rejectedOps).toHaveLength(1);
+    expect(state.pendingOps).toHaveLength(0);
+    await bookmarks.update("a", { title: "later" });
+    expect((await runSyncCycle()).pushed).toBe(1);
+    expect(state.rejectedOps).toHaveLength(1);
+  } finally {
+    deletedParent = undefined;
+  }
 });

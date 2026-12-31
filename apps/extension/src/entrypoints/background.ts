@@ -66,7 +66,7 @@ export default defineBackground(() => {
       apiUrl: DEFAULT_API_URL,
       deviceName: state.deviceName,
       lastSyncAt: state.lastSyncAt,
-      pendingCount: state.pendingOps.length + state.deferredOps.length,
+      pendingCount: state.pendingOps.length + state.rejectedOps.length + state.deferredOps.length,
     };
   }
 });

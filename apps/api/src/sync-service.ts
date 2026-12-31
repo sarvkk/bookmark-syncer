@@ -4,7 +4,8 @@ import {
   syncOperations,
   type ActiveLibrary,
   type BookmarkRow,
-  type Database,
+  type PushDatabase,
+  users,
 } from "@syncer/db";
 import {
   isRootId,
@@ -19,6 +20,8 @@ import {
   type Tree,
   type TreeNode,
 } from "@syncer/sync";
+
+type Database = Pick<PushDatabase, "select" | "insert" | "update">;
 
 interface Scope {
   userId: string;
@@ -186,21 +189,20 @@ export interface PushOutcome {
   serverCursor: number;
 }
 
-/**
- * Processes a validated batch of operations sequentially:
- *
- * 1. identity + ownership validation (rejections are NOT recorded);
- * 2. append to sync_operations with ON CONFLICT DO NOTHING,
- *    making retries idempotent ("duplicate");
- * 3. apply accepted operations to the canonical bookmark table using the
- *    same engine rules devices use, translating effects into row writes.
- *
- * neon-http has no interactive transactions, so steps 2 and 3 are separate
- * statements. The operation log remains authoritative for convergence; the
- * materialized table is eventually consistent under races. See
- * docs/architecture.md ("Consistency notes").
- */
+// Serialize writers for this account before allocating sequence numbers.
+// An aborted batch leaves neither a visible log entry nor a partial tree.
 export async function processPush(
+  db: PushDatabase,
+  ctx: Scope & { deviceId: string },
+  operations: SyncOperation[],
+): Promise<PushOutcome> {
+  return db.transaction(async tx => {
+    await tx.select({ id: users.id }).from(users).where(eq(users.id, ctx.userId)).for("update");
+    return applyBatch(tx, ctx, operations);
+  });
+}
+
+async function applyBatch(
   db: Database,
   ctx: Scope & { deviceId: string },
   operations: SyncOperation[],
@@ -234,26 +236,15 @@ export async function processPush(
         clientTimestamp: op.timestamp,
       })
       .onConflictDoNothing()
-      .returning({ seq: syncOperations.seq });
+      .returning();
 
     if (inserted.length === 0) {
       results.push(await retryOrReject(db, ctx, op, "uuid-conflict"));
       continue;
     }
 
-    try {
-      await applyToCanonical(db, ctx, op);
-      results.push({ operationId: op.operationId, status: "applied" });
-    } catch {
-      // The operation is durably logged, so pull-based replay converges even
-      // if this materialized write failed. Report a soft rejection so the
-      // client does not treat it as confirmed.
-      results.push({
-        operationId: op.operationId,
-        status: "rejected",
-        reason: "canonical-apply-failed",
-      });
-    }
+    await applyToCanonical(db, ctx, op);
+    results.push({ operationId: op.operationId, status: "applied" });
   }
 
   const cursorRows = await db
@@ -271,16 +262,21 @@ async function retryOrReject(
   op: SyncOperation,
   reason: string,
 ): Promise<PushResult> {
-  const [retry] = await db.select({ seq: syncOperations.seq }).from(syncOperations)
+  const [retry] = await db.select({ claimsEntity: syncOperations.claimsEntity }).from(syncOperations)
     .where(and(
       inLog(scope), eq(syncOperations.operationId, op.operationId),
       eq(syncOperations.deviceId, op.deviceId), eq(syncOperations.entityId, op.entityId),
       eq(syncOperations.type, op.type), eq(syncOperations.payload, op.payload),
       eq(syncOperations.clientTimestamp, op.timestamp),
     ));
-  return retry
-    ? { operationId: op.operationId, status: "duplicate" }
-    : { operationId: op.operationId, status: "rejected", reason };
+  if (!retry) return { operationId: op.operationId, status: "rejected", reason };
+  // Older builds could persist the initial UUID claim without its row.
+  // Never replay an old edit over a newer value or an existing tombstone.
+  if (retry.claimsEntity && !(await loadEntityRow(db, scope, op.entityId))) {
+    if (reason !== "uuid-conflict") return { operationId: op.operationId, status: "rejected", reason };
+    await applyToCanonical(db, scope, op);
+  }
+  return { operationId: op.operationId, status: "duplicate" };
 }
 
 async function validateOwnershipAndParents(

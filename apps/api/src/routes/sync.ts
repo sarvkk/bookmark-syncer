@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { and, asc, eq, gt } from "drizzle-orm";
-import { syncCursors, syncOperations } from "@syncer/db";
+import { syncCursors, syncOperations, withPushDatabase } from "@syncer/db";
 import {
   PullQuerySchema,
   PushRequestSchema,
@@ -26,11 +26,11 @@ syncRoutes.post("/sync/push", async (c) => {
     return c.json({ error: "invalid operations", details: parsed.error.flatten() }, 400);
   }
 
-  const outcome = await processPush(getDb(c), {
+  const outcome = await withPushDatabase(c.env.DATABASE_URL, getDb(c), db => processPush(db, {
     library,
     userId: c.get("userId"),
     deviceId: c.get("deviceId"),
-  }, parsed.data.operations);
+  }, parsed.data.operations));
 
   const response: PushResponse = {
     results: outcome.results,
