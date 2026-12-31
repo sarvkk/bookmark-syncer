@@ -57,11 +57,11 @@ authRoutes.post("/auth/pair", async (c) => {
   const { name, platform, code } = parsed.data;
   const deviceToken = randomToken();
   const [device] = await getDb(c).update(devices)
-    .set({ name, platform, tokenHash: "paired:" + await sha256Hex(deviceToken) })
+    .set({ name, platform, scopedBookmarks: true, tokenHash: "paired:" + await sha256Hex(deviceToken) })
     .where(and(
       eq(devices.tokenHash, "invite:" + await sha256Hex(code)),
       gt(devices.createdAt, sql`clock_timestamp() - interval '5 minutes'`),
     )).returning({ deviceId: devices.id, userId: devices.userId });
   if (!device) return c.json({ error: "invalid or expired invitation" }, 401);
-  return c.json({ ...device, deviceToken }, 201);
+  return c.json({ ...device, deviceToken, library: platform }, 201);
 });

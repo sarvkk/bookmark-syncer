@@ -15,7 +15,10 @@ tabRoutes.use("*", async (c, next) => {
 
 const receipt = { deviceId: tabSnapshots.deviceId, savedAt: tabSnapshots.savedAt };
 
-tabRoutes.post("/", bodyLimit({ maxSize: MAX_TAB_BYTES }), async (c) => {
+tabRoutes.post("/", bodyLimit({
+  maxSize: MAX_TAB_BYTES,
+  onError: (c) => c.json({ error: "snapshot too large" }, 413),
+}), async (c) => {
   const parsed = TabUploadSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ error: "invalid snapshot" }, 400);
   const { tabs } = parsed.data;

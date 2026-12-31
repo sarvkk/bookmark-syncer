@@ -10,6 +10,7 @@ export const StatusMessage = z.discriminatedUnion("type", [
 export interface StatusResponse {
   apiUrl: string;
   connected: boolean;
+  legacy: boolean;
   status: string;
   deviceName: string;
   lastSyncAt?: number;

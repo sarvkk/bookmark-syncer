@@ -5,6 +5,10 @@ or go the other way. Each paired installation keeps one manual snapshot
 in PostgreSQL. The source can shut down after upload. The destination
 opens new tabs only when you select them and click **Open selected**.
 
+One personal account has two bookmark libraries. Helium syncs with Helium
+across Ubuntu and CachyOS. Zen syncs with Zen. Brave shares the Chromium
+library with Helium. Manual tab snapshots work across both libraries.
+
 Supported browsers:
 
 | Browser | Engine target | Adapter |
@@ -40,9 +44,9 @@ titles and URLs, including private links and query parameters.
 
 The operator issues a five-minute, single-use invitation. Each paired
 installation can invite the next one. Email registration and the dashboard
-are restricted to explicit local development. Legacy installations must
-pair again. Apply migration `0001_tab_snapshots` before upgrading the API.
-It leaves the bookmark operation log intact.
+are restricted to explicit local development. Before migrating to
+`0002_bookmark_libraries`, [back up and review legacy installations](docs/personal-sync.md#upgrade-from-a-shared-library).
+Old history stays archived and each installation must pair again.
 
 ## Development commands
 

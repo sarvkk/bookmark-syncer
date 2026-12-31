@@ -70,7 +70,7 @@ const { firefoxAdapter } = await import("../src/adapters/firefox");
 mock.module("../src/adapters", () => ({ getBrowserAdapter: () => firefox ? firefoxAdapter : chromiumAdapter }));
 mock.module("../src/lib/api-client", () => ({
   ApiError: Error,
-  pairDevice: async () => ({ userId, deviceId: crypto.randomUUID(), deviceToken: crypto.randomUUID() }),
+  pairDevice: async () => ({ library: firefox ? "firefox" : "chromium", userId, deviceId: crypto.randomUUID(), deviceToken: crypto.randomUUID() }),
   pullOperations: async (_auth: unknown, cursor: number) => {
     if (offline) throw new Error("offline");
     const operations = log.slice(cursor, cursor + 2);
@@ -83,21 +83,22 @@ mock.module("../src/lib/api-client", () => ({
   },
 }));
 const { connectAccount, runSyncCycle } = await import("../src/lib/sync-loop");
-const { loadState, resetState } = await import("../src/lib/storage");
+const { loadState, resetState, saveState, defaultState } = await import("../src/lib/storage");
 const { registerBookmarkListeners } = await import("../src/lib/listeners");
 const { serialize } = await import("../src/lib/loop-guard");
 const drain = () => serialize(async () => {});
 registerBookmarkListeners();
 
-test("Chromium to Firefox merges live nested items once, resumes offline, and suppresses echoes", async () => {
-  tree = folder("0", [
-    { ...folder("1", [folder("work", [link("a", "common"), link("b", "ubuntu")]), link("x", "old")]), folderType: "bookmarks-bar" },
-    { ...folder("2", []), folderType: "other" },
+test("Zen to Zen merges live nested items once, resumes offline, and suppresses echoes", async () => {
+  firefox = true;
+  tree = folder("root", [
+    folder("toolbar_____", [folder("work", [link("a", "common"), link("b", "ubuntu")]), link("x", "old")]),
+    folder("menu________", []), folder("unfiled_____", []),
   ]);
-  expect((await connectAccount("first", "Helium on Ubuntu")).ok).toBe(true);
+  expect((await connectAccount("first", "Zen on Ubuntu")).ok).toBe(true);
   expect(log).toHaveLength(4);
   const first = await loadState();
-  expect(first.deviceName).toBe("Helium on Ubuntu");
+  expect(first.deviceName).toBe("Zen on Ubuntu");
   await bookmarks.remove("x");
   await bookmarks.update("b", { title: "renamed" });
   await runSyncCycle();
@@ -125,7 +126,7 @@ test("Chromium to Firefox merges live nested items once, resumes offline, and su
   expect(find("y")?.title).toBe("old");
   expect(log.slice(6).map(op => op.type)).toEqual(["CREATE", "CREATE"]);
   expect(second.pendingOps).toHaveLength(0);
-  expect((await connectAccount("again", "Helium on Ubuntu")).ok).toBe(false);
+  expect((await connectAccount("again", "Zen on Ubuntu")).ok).toBe(false);
   await runSyncCycle();
   expect(log).toHaveLength(8);
 
@@ -145,7 +146,7 @@ test("Chromium to Firefox merges live nested items once, resumes offline, and su
   // A fresh installation over the same populated profile matches the final
   // values (including edits) without replaying historical removals.
   await resetState();
-  expect((await connectAccount("reinstall", "Helium on Ubuntu")).ok).toBe(true);
+  expect((await connectAccount("reinstall", "Zen on Ubuntu")).ok).toBe(true);
   await drain();
   expect(log).toHaveLength(10);
   expect(work.children).toHaveLength(3);
@@ -161,7 +162,7 @@ test("remote retries stay local, offline edits win by sequence and tombstones su
     { ...folder("1", [link("a", "test")]), folderType: "bookmarks-bar" },
     { ...folder("2", []), folderType: "other" },
   ]);
-  expect((await connectAccount("new", "Helium on Ubuntu")).ok).toBe(true);
+  expect((await connectAccount("new", "Zen on Ubuntu")).ok).toBe(true);
   const state = await loadState();
   const entityId = state.browserToId.a!;
   const remote = { userId, deviceId: crypto.randomUUID(), entityId, timestamp: Date.now() };
@@ -205,4 +206,39 @@ test("remote retries stay local, offline edits win by sequence and tombstones su
   expect(find("1")?.children).toHaveLength(0);
   expect(state.pendingOps).toHaveLength(0);
   expect(log).toHaveLength(7);
+});
+
+test("legacy sync stays paused and re-pair cannot discard or resend mixed queues", async () => {
+  const entityId = crypto.randomUUID();
+  const deviceId = crypto.randomUUID();
+  const oldDelete: SyncOperation = { userId, deviceId, entityId, operationId: crypto.randomUUID(),
+    timestamp: Date.now(), type: "DELETE", payload: {} };
+  const legacy = { ...defaultState(), userId, deviceId, paired: true, deviceToken: "legacy",
+    lastCursor: 123, idToBrowser: { [entityId]: "a" }, browserToId: { a: entityId },
+    deletedIds: { [entityId]: true as const } };
+  log.length = 0;
+  for (const queue of [
+    { pendingOps: [oldDelete] }, { deferredOps: [{ operation: oldDelete, attempts: 0 }] },
+  ]) {
+    const before = { ...legacy, ...queue };
+    await saveState(structuredClone(before));
+    expect((await runSyncCycle({ force: true })).ok).toBe(false);
+    expect((await connectAccount("new", "Helium")).ok).toBe(false);
+    expect(await loadState()).toEqual(before);
+    expect(log).toHaveLength(0);
+  }
+
+  await saveState(legacy);
+  firefox = false;
+  tree = folder("0", [
+    { ...folder("1", [link("a", "reviewed")]), folderType: "bookmarks-bar" },
+    { ...folder("2", []), folderType: "other" },
+  ]);
+  expect((await connectAccount("new", "Helium")).ok).toBe(true);
+  const fresh = await loadState();
+  expect(fresh.library).toBe("chromium");
+  expect(fresh.lastCursor).toBe(1);
+  expect(fresh.deletedIds).toEqual({});
+  expect(fresh.browserToId.a).not.toBe(entityId);
+  expect(log.map(op => op.type)).toEqual(["CREATE"]);
 });

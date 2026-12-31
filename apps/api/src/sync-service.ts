@@ -2,6 +2,7 @@ import { and, eq, inArray, isNull, max } from "drizzle-orm";
 import {
   bookmarks,
   syncOperations,
+  type ActiveLibrary,
   type BookmarkRow,
   type Database,
 } from "@syncer/db";
@@ -18,6 +19,19 @@ import {
   type Tree,
   type TreeNode,
 } from "@syncer/sync";
+
+interface Scope {
+  userId: string;
+  library: ActiveLibrary;
+}
+
+function inLibrary(scope: Scope) {
+  return and(eq(bookmarks.userId, scope.userId), eq(bookmarks.library, scope.library));
+}
+
+export function inLog(scope: Scope) {
+  return and(eq(syncOperations.userId, scope.userId), eq(syncOperations.library, scope.library));
+}
 
 interface LoadedState {
   tree: Tree;
@@ -46,26 +60,26 @@ function putRow(tree: Tree, row: BookmarkRow, state: LoadedState): void {
 
 async function loadEntityRow(
   db: Database,
-  userId: string,
+  scope: Scope,
   entityId: string,
 ): Promise<BookmarkRow | null> {
   const rows = await db
     .select()
     .from(bookmarks)
-    .where(and(eq(bookmarks.id, entityId), eq(bookmarks.userId, userId)))
+    .where(and(eq(bookmarks.id, entityId), inLibrary(scope)))
     .limit(1);
   return rows[0] ?? null;
 }
 
 async function loadLiveChildrenOf(
   db: Database,
-  userId: string,
+  scope: Scope,
   parentId: string,
   state: LoadedState,
 ): Promise<void> {
   const condition = isRootId(parentId)
-    ? and(eq(bookmarks.userId, userId), eq(bookmarks.rootId, parentId), isNull(bookmarks.deletedAt))
-    : and(eq(bookmarks.userId, userId), eq(bookmarks.parentId, parentId), isNull(bookmarks.deletedAt));
+    ? and(inLibrary(scope), eq(bookmarks.rootId, parentId), isNull(bookmarks.deletedAt))
+    : and(inLibrary(scope), eq(bookmarks.parentId, parentId), isNull(bookmarks.deletedAt));
   const rows = await db.select().from(bookmarks).where(condition);
   for (const row of rows) {
     putRow(state.tree, row, state);
@@ -75,14 +89,14 @@ async function loadLiveChildrenOf(
 
 async function loadParentChain(
   db: Database,
-  userId: string,
+  scope: Scope,
   startId: string,
   state: LoadedState,
 ): Promise<void> {
   let currentId: string | null = isRootId(startId) ? null : startId;
   let depth = 0;
   while (currentId && depth < 100) {
-    const row = await loadEntityRow(db, userId, currentId);
+    const row = await loadEntityRow(db, scope, currentId);
     if (!row) break;
     putRow(state.tree, row, state);
     currentId = row.rootId !== null ? null : row.parentId;
@@ -92,7 +106,7 @@ async function loadParentChain(
 
 async function loadSubtree(
   db: Database,
-  userId: string,
+  scope: Scope,
   rootEntityId: string,
   state: LoadedState,
 ): Promise<void> {
@@ -104,7 +118,7 @@ async function loadSubtree(
       .from(bookmarks)
       .where(
         and(
-          eq(bookmarks.userId, userId),
+          inLibrary(scope),
           inArray(bookmarks.parentId, frontier),
           isNull(bookmarks.deletedAt),
         ),
@@ -126,7 +140,7 @@ async function loadSubtree(
  */
 async function buildState(
   db: Database,
-  userId: string,
+  scope: Scope,
   op: SyncOperation,
 ): Promise<LoadedState> {
   const state: LoadedState = {
@@ -135,16 +149,16 @@ async function buildState(
     touchedParents: new Set(),
   };
 
-  const entity = await loadEntityRow(db, userId, op.entityId);
+  const entity = await loadEntityRow(db, scope, op.entityId);
   if (entity) {
     putRow(state.tree, entity, state);
   }
 
   if (op.type === "DELETE") {
     if (entity && !entity.deletedAt) {
-      await loadSubtree(db, userId, op.entityId, state);
+      await loadSubtree(db, scope, op.entityId, state);
       const parent = entity.rootId ?? entity.parentId;
-      if (parent) await loadLiveChildrenOf(db, userId, parent, state);
+      if (parent) await loadLiveChildrenOf(db, scope, parent, state);
     }
     return state;
   }
@@ -154,13 +168,13 @@ async function buildState(
   }
 
   const parentId = op.payload.parentId;
-  await loadParentChain(db, userId, parentId, state);
-  await loadLiveChildrenOf(db, userId, parentId, state);
+  await loadParentChain(db, scope, parentId, state);
+  await loadLiveChildrenOf(db, scope, parentId, state);
 
   if (op.type === "MOVE" && entity && !entity.deletedAt) {
     const oldParentId = entity.rootId ?? entity.parentId;
     if (oldParentId) {
-      await loadLiveChildrenOf(db, userId, oldParentId, state);
+      await loadLiveChildrenOf(db, scope, oldParentId, state);
     }
   }
 
@@ -176,7 +190,7 @@ export interface PushOutcome {
  * Processes a validated batch of operations sequentially:
  *
  * 1. identity + ownership validation (rejections are NOT recorded);
- * 2. append to sync_operations with ON CONFLICT DO NOTHING on operation_id,
+ * 2. append to sync_operations with ON CONFLICT DO NOTHING,
  *    making retries idempotent ("duplicate");
  * 3. apply accepted operations to the canonical bookmark table using the
  *    same engine rules devices use, translating effects into row writes.
@@ -188,7 +202,7 @@ export interface PushOutcome {
  */
 export async function processPush(
   db: Database,
-  ctx: { userId: string; deviceId: string },
+  ctx: Scope & { deviceId: string },
   operations: SyncOperation[],
 ): Promise<PushOutcome> {
   const results: PushResult[] = [];
@@ -199,9 +213,10 @@ export async function processPush(
       continue;
     }
 
-    const rejection = await validateOwnershipAndParents(db, ctx.userId, op);
-    if (rejection !== null) {
-      results.push({ operationId: op.operationId, status: "rejected", reason: rejection });
+    const validation = await validateOwnershipAndParents(db, ctx, op);
+    if (typeof validation === "string") {
+      // An acknowledged CREATE may be retried after its parent was deleted.
+      results.push(await retryOrReject(db, ctx, op, validation));
       continue;
     }
 
@@ -209,23 +224,25 @@ export async function processPush(
       .insert(syncOperations)
       .values({
         operationId: op.operationId,
-        userId: op.userId,
+        userId: ctx.userId,
+        library: ctx.library,
+        claimsEntity: validation.claimsEntity,
         deviceId: op.deviceId,
         entityId: op.entityId,
         type: op.type,
         payload: op.payload,
         clientTimestamp: op.timestamp,
       })
-      .onConflictDoNothing({ target: syncOperations.operationId })
+      .onConflictDoNothing()
       .returning({ seq: syncOperations.seq });
 
     if (inserted.length === 0) {
-      results.push({ operationId: op.operationId, status: "duplicate" });
+      results.push(await retryOrReject(db, ctx, op, "uuid-conflict"));
       continue;
     }
 
     try {
-      await applyToCanonical(db, ctx.userId, op);
+      await applyToCanonical(db, ctx, op);
       results.push({ operationId: op.operationId, status: "applied" });
     } catch {
       // The operation is durably logged, so pull-based replay converges even
@@ -242,78 +259,59 @@ export async function processPush(
   const cursorRows = await db
     .select({ value: max(syncOperations.seq) })
     .from(syncOperations)
-    .where(eq(syncOperations.userId, ctx.userId));
+    .where(inLog(ctx));
   const serverCursor = Number(cursorRows[0]?.value ?? 0);
 
   return { results, serverCursor };
 }
 
-async function loadEntityRowAnyUser(
+async function retryOrReject(
   db: Database,
-  entityId: string,
-): Promise<BookmarkRow | null> {
-  const rows = await db
-    .select()
-    .from(bookmarks)
-    .where(eq(bookmarks.id, entityId))
-    .limit(1);
-  return rows[0] ?? null;
+  scope: Scope,
+  op: SyncOperation,
+  reason: string,
+): Promise<PushResult> {
+  const [retry] = await db.select({ seq: syncOperations.seq }).from(syncOperations)
+    .where(and(
+      inLog(scope), eq(syncOperations.operationId, op.operationId),
+      eq(syncOperations.deviceId, op.deviceId), eq(syncOperations.entityId, op.entityId),
+      eq(syncOperations.type, op.type), eq(syncOperations.payload, op.payload),
+      eq(syncOperations.clientTimestamp, op.timestamp),
+    ));
+  return retry
+    ? { operationId: op.operationId, status: "duplicate" }
+    : { operationId: op.operationId, status: "rejected", reason };
 }
 
 async function validateOwnershipAndParents(
   db: Database,
-  userId: string,
+  scope: Scope,
   op: SyncOperation,
-): Promise<string | null> {
-  // Entity IDs are client-generated UUIDs; reject any operation that
-  // references an entity belonging to a different account.
-  const foreign = await loadEntityRowAnyUser(db, op.entityId);
-  if (foreign && foreign.userId !== userId) {
+): Promise<string | { claimsEntity: boolean }> {
+  // Check global UUID ownership even for CREATE and delete-before-create.
+  const [owner] = await db.select({ userId: bookmarks.userId, library: bookmarks.library })
+    .from(bookmarks).where(eq(bookmarks.id, op.entityId));
+  if (owner && (owner.userId !== scope.userId || owner.library !== scope.library)) {
     return "entity-owned-by-other";
   }
+  if (!owner && (op.type === "MOVE" || op.type === "UPDATE")) return "unknown-entity";
 
-  const entity = await loadEntityRow(db, userId, op.entityId);
-
-  if (op.type === "CREATE") {
-    if (!entity) {
-      const parentId = op.payload.parentId;
-      if (!isRootId(parentId)) {
-        const parent = await loadEntityRow(db, userId, parentId);
-        if (!parent || parent.kind !== "folder" || parent.deletedAt) {
-          return "invalid-parent";
-        }
-      }
-    }
-    return null;
-  }
-
-  if (op.type === "DELETE") {
-    return null;
-  }
-
-  if (!entity) {
-    return "unknown-entity";
-  }
-
-  if (op.type === "MOVE") {
+  if (op.type === "CREATE" || op.type === "MOVE") {
     const parentId = op.payload.parentId;
     if (!isRootId(parentId)) {
-      const parent = await loadEntityRow(db, userId, parentId);
-      if (!parent || parent.kind !== "folder" || parent.deletedAt) {
-        return "invalid-parent";
-      }
+      const parent = await loadEntityRow(db, scope, parentId);
+      if (!parent || parent.kind !== "folder" || parent.deletedAt) return "invalid-parent";
     }
   }
-
-  return null;
+  return { claimsEntity: !owner };
 }
 
 async function applyToCanonical(
   db: Database,
-  userId: string,
+  scope: Scope,
   op: SyncOperation,
 ): Promise<void> {
-  const state = await buildState(db, userId, op);
+  const state = await buildState(db, scope, op);
 
   const preDeleteSubtree =
     op.type === "DELETE" ? collectSubtreeIds(state.tree, op.entityId) : [];
@@ -331,7 +329,8 @@ async function applyToCanonical(
         .insert(bookmarks)
         .values({
           id: op.entityId,
-          userId,
+          userId: scope.userId,
+          library: scope.library,
           kind: "bookmark",
           title: "",
           deletedAt: new Date(),
@@ -351,7 +350,8 @@ async function applyToCanonical(
           .insert(bookmarks)
           .values({
             id: node.id,
-            userId,
+            userId: scope.userId,
+            library: scope.library,
             kind: node.kind,
             title: node.title,
             url: node.url,
@@ -366,7 +366,7 @@ async function applyToCanonical(
         await db
           .update(bookmarks)
           .set({ title: effect.title, url: effect.url, updatedAt: now })
-          .where(and(eq(bookmarks.id, effect.nodeId), eq(bookmarks.userId, userId)));
+          .where(and(eq(bookmarks.id, effect.nodeId), inLibrary(scope)));
         break;
       }
       case "move": {
@@ -379,7 +379,7 @@ async function applyToCanonical(
             position: effect.position,
             updatedAt: now,
           })
-          .where(and(eq(bookmarks.id, effect.nodeId), eq(bookmarks.userId, userId)));
+          .where(and(eq(bookmarks.id, effect.nodeId), inLibrary(scope)));
         break;
       }
       case "delete": {
@@ -389,7 +389,7 @@ async function applyToCanonical(
           .set({ deletedAt: now, updatedAt: now })
           .where(
             and(
-              eq(bookmarks.userId, userId),
+              inLibrary(scope),
               inArray(bookmarks.id, ids),
               isNull(bookmarks.deletedAt),
             ),
@@ -399,7 +399,7 @@ async function applyToCanonical(
     }
   }
 
-  await resyncPositions(db, userId, state);
+  await resyncPositions(db, scope, state);
 }
 
 /**
@@ -408,7 +408,7 @@ async function applyToCanonical(
  */
 async function resyncPositions(
   db: Database,
-  userId: string,
+  scope: Scope,
   state: LoadedState,
 ): Promise<void> {
   for (const parentId of state.touchedParents) {
@@ -419,7 +419,7 @@ async function resyncPositions(
         await db
           .update(bookmarks)
           .set({ position: child.position, updatedAt: new Date() })
-          .where(and(eq(bookmarks.id, child.id), eq(bookmarks.userId, userId)));
+          .where(and(eq(bookmarks.id, child.id), inLibrary(scope)));
       }
     }
   }

@@ -5,13 +5,48 @@ bookmark sync disabled. Populate them only with synthetic links. Back up both
 libraries before any later use with real profiles. Do not copy browser profile
 files, extension storage or credentials between installations.
 
+Use one account for all four installations. Helium on Ubuntu and Helium on
+CachyOS sync the Chromium library (also used by Brave). Zen on both systems
+syncs the Firefox library. Only manual tab snapshots span both libraries.
+To copy bookmarks across engines once, review a browser-native HTML export
+and import selected links into the destination. They become independent copies.
+
+## Upgrade from a shared library
+
+1. Pause edits. Export each profile’s bookmarks separately using the browser
+   bookmark manager. Back up PostgreSQL and verify the backups. Record pending
+   edits and deletions separately. An HTML export captures only live links.
+2. Before upgrading, finish any pending tab upload or explicitly discard its
+   local copy. Delete unwanted server snapshots from their original source.
+   Check the old bookmark queue on every installation. Only finish syncing
+   against the old API if you intend those changes to reach the old shared
+   tree. Otherwise keep the old profile and queue intact and reconcile edits
+   manually in a fresh profile. Never clear storage or uninstall with pending
+   changes. Re-pairing is blocked with pending or deferred bookmark operations.
+3. Stop old API instances and disable old extension builds. Apply migrations
+   through `0002_bookmark_libraries` and upgrade all API instances before
+   pairing with the new builds. Never run the old API against the upgraded
+   database. It cannot distinguish the new libraries.
+4. Keep the same personal email. The migration archives existing bookmarks,
+   tombstones and operations under `legacy`. It preserves devices, cursors and
+   tab snapshots. Old tokens cannot sync bookmarks. Re-pairing issues a new
+   installation ID. Existing snapshots remain readable under their original
+   sources. Revoke unused credentials without deleting device rows.
+5. Prepare one reviewed starting tree per engine. A previously mixed profile
+   still contains both browsers’ links. Prefer a clean profile and import only
+   the desired items. If reusing a profile with empty queues, remove unwanted
+   copies **while sync is disabled** after verifying backups. Connect resets
+   extension mappings, tombstones and cursor and merges all live local items
+   into that engine’s library. No legacy operations replay. Check the result
+   before pairing its peer, then repeat for the other engine.
+
 ## Choose a backend before pairing
 
 For dual boot, both systems need access to **the same persistent database**.
 Use a private HTTPS API on a reachable host or run the local API on each OS
 with the same remote PostgreSQL database and personal email. In the latter
 case use the same loopback origin on both installations. Run migrations
-once against that database, including `0001_tab_snapshots` for upgrades.
+once against that database, through `0002_bookmark_libraries`.
 Keep database credentials on the API side. Ubuntu-only localhost and an
 SSH tunnel to a powered-off Ubuntu installation cannot serve CachyOS.
 
@@ -41,7 +76,7 @@ For an existing config, edit the three unquoted values in
 `apps/api/.dev.vars` directly. Environment variables override the file.
 The Bun server listens on 127.0.0.1 port 8787. Check
 `curl -fsS http://localhost:8787/health`. The email is a server-selected
-library key. No verification email is sent. For an upgrade, use the existing
+account key. No verification email is sent. For an upgrade, use the existing
 lowercase email and database. The original migration remains unchanged.
 
 For separate machines, keep the API running. From CachyOS, forward the
@@ -121,18 +156,18 @@ secret temporarily for recovery. The deployment path here targets Workers.
    and use it on CachyOS within five minutes. Repeat with a fresh code for
    each additional Brave, Helium or Zen profile. In dual boot, issue the
    code just before reboot or use operator recovery on the destination.
-6. Expand **Bookmarks** and press **Sync now** on CachyOS, then Ubuntu. Routine reconnects use the
+6. Expand **Helium bookmarks** or **Zen bookmarks** and press **Sync now** on CachyOS, then Ubuntu. Routine reconnects use the
    saved credentials and queue. After an interrupted pull use **Sync now**.
    A lost pairing response may require a fresh code. Never clear extension
-   storage with pending changes. Legacy email installations require a new
-   invitation. Use the same account and origin to retain pending changes.
+   storage with pending changes. For old installations follow
+   [the upgrade steps](#upgrade-from-a-shared-library) first.
 
 ## Transfer tabs across a reboot
 
 1. Pair each installation once. Use the Chromium build for Helium on both
    systems and the Firefox build for Zen on both. All paired installations
-   can also read each other's snapshots across engines. Pairing merges the
-   same bookmark library as before. It does not upload open tabs.
+   can also read each other's snapshots across engines. Pairing merges bookmarks
+   only within the same engine. It does not upload open tabs.
 2. In a clean source profile open `https://example.org/a` and
    `https://example.org/b` in normal windows. Click **Save open tabs** only
    if you want to share all eligible tabs with the configured API. Keep
@@ -163,6 +198,8 @@ window layout or form contents.
 
 ## Bookmark smoke test
 
+* Run the following checks once per engine. Use a distinct test URL per
+  engine and verify it never appears on either installation of the other.
 * Before pairing, create toolbar folder Work on both sides. Add the same
   title and URL `https://example.org/common` in each. Add a nested folder
   with `/ubuntu` on Ubuntu and a separate `/cachy` link on CachyOS.
@@ -170,7 +207,7 @@ window layout or form contents.
   Put an identical link on CachyOS before pairing it. After both sync,
   check for one common link, both unique links and the preserved local
   copy of the historical deletion. Repeat sync twice and check counts.
-* Rename and move a test link on Zen. Sync both ways. Take one profile
+* Rename and move a test link on Ubuntu. Sync both ways. Take one profile
   offline, edit the same title on both, sync the online installation,
   then reconnect and push the offline edit last. Verify that title wins.
   Delete one synthetic link after pairing and verify removal propagates.

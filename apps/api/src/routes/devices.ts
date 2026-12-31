@@ -40,6 +40,7 @@ deviceRoutes.post("/devices", async (c) => {
       userId,
       name: parsed.data.name,
       platform: parsed.data.platform,
+      scopedBookmarks: true,
       tokenHash: await sha256Hex(token),
     })
     .returning({ id: devices.id });

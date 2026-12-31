@@ -10,16 +10,15 @@ Browser bookmark IDs are **profile-local** and never used as global identity.
 
 ```text
 global entity ID (uuid)
-        ├── Chromium local node id   (extension storage mapping)
-        ├── Firefox local node id    (extension storage mapping)
-        └── Zen local node id        (same Firefox mapping)
+        ├── Zen on Ubuntu local node id
+        └── Zen on CachyOS local node id
 ```
 
 | Identifier | Scope | Lifetime |
 | --- | --- | --- |
 | `userId` | account | forever |
 | `deviceId` | one extension installation | until device removed |
-| `entityId` | one bookmark/folder across all browsers | forever (tombstoned on delete) |
+| `entityId` | one bookmark/folder within one library | forever (tombstoned on delete) |
 | `operationId` | one synchronization operation | forever (log + idempotency key) |
 
 Root folders are *not* entities because browsers expose different root
@@ -65,7 +64,7 @@ pull ops after lastCursor → apply through engine → browser mutations
 ## 3. Determinism and conflicts
 
 The server assigns each accepted operation a monotonic `seq` at arrival.
-Every device replays the same total order via `/sync/pull?cursor=N`, so the
+Devices in one library replay the same total order via `/sync/pull?cursor=N`, so the
 **last operation in server sequence wins** — a well-defined LWW variant that
 requires no clock synchronization between devices.
 
@@ -99,8 +98,23 @@ between them leaves the table stale but the log complete — replay converges,
 and pushes acknowledge accordingly. Tightening this into a transaction is a
 known follow-up (swap driver or use a proxy).
 
-Idempotency is enforced by a unique index on `sync_operations.operation_id`
-with `ON CONFLICT DO NOTHING`; retries receive status `duplicate`.
+The server uses the authenticated device row's platform to scope bookmarks
+and operations by `(user_id, library)`. Pairing records the adapter once.
+Device names, OS and sync request fields cannot switch libraries. A paired
+device can invite either platform, so the split prevents accidental merging
+within an account. It provides no protection against a compromised account.
+
+Sequence numbers are global and can have gaps. Pull accepts zero or a
+sequence in the caller's library. Push reports that library's maximum.
+Each device has one immutable platform and owner, so its ID also scopes its
+stored cursor. Legacy devices retain their cursors but cannot sync bookmarks.
+The loopback dashboard defaults to the archived tree. Use
+`/bookmarks/tree?library=chromium` or `?library=firefox` for a live tree.
+
+Entity and operation UUIDs remain globally unique. A partial unique index
+reserves a new entity ID on the first CREATE or delete-before-create log
+entry, even if two libraries race before the canonical insert. Only the
+original operation in its own library receives a duplicate acknowledgement.
 
 ## 5. Initial merge and event handling
 
@@ -131,7 +145,7 @@ operations enter push. Alarms retry every minute subject to backoff.
 ## 7. Authentication
 
 See [personal sync](personal-sync.md) for the operator workflow. The configured
-email selects one library. An operator bearer or a paired device authorizes
+email selects one personal account. An operator bearer or a paired device authorizes
 creating a pending device. Its unique token hash is prefixed with `invite:`.
 One conditional SQL update checks the digest and database creation time and
 replaces it with a separate `paired:` digest. Concurrent redemptions compete
@@ -145,7 +159,7 @@ Legacy unprefixed hashes and user-bearer endpoints work only in isolated dev mod
   `/sync/*` (120/min). In-memory and per-isolate: abuse mitigation rather
   than a hard guarantee.
 * **Ownership enforcement** — every pushed operation is checked against a
-  cross-user lookup; operations referencing another account's entity IDs are
+  global ownership lookup. References outside the account or library are
   rejected (`entity-owned-by-other`) and never enter the log.
 * **Identity binding** — device tokens are bound to their exact
   `(userId, deviceId)` pair; mismatches are rejected before any state is read.

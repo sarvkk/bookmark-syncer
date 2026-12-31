@@ -2,12 +2,8 @@ import { useEffect, useState } from "react";
 import { browser } from "#imports";
 import { TabUploadSchema, type TabSource, type TabUpload } from "@syncer/shared";
 import { ApiError, deleteSnapshot, listSources, readSnapshot, uploadTabs } from "../../lib/api-client";
-import { connected, loadState, type SyncState } from "../../lib/storage";
+import { connected, loadState, pendingTabKey, type SyncState } from "../../lib/storage";
 import { captureTabs, CaptureError, restoreTabs, sendTabs } from "../../lib/tabs";
-
-function pendingKey(state: SyncState) {
-  return ["pendingTabs", state.apiUrl, state.userId, state.deviceId].join(":");
-}
 
 export function Tabs() {
   const [auth, setAuth] = useState<SyncState>();
@@ -24,7 +20,7 @@ export function Tabs() {
     async function init() {
       const state = await loadState();
       if (!connected(state)) throw new Error();
-      const key = pendingKey(state);
+      const key = pendingTabKey(state);
       const local = (await browser.storage.local.get(key))[key];
       if (!live) return;
       if (local) setPending(TabUploadSchema.parse(local));
@@ -59,7 +55,7 @@ export function Tabs() {
   }
 
   async function store(state: SyncState, value: TabUpload | null) {
-    const key = pendingKey(state);
+    const key = pendingTabKey(state);
     if (value) await browser.storage.local.set({ [key]: value });
     else await browser.storage.local.remove(key);
     setPending(value);

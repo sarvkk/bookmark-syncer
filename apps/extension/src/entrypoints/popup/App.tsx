@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { browser } from "#imports";
 import { InvitationSchema, type Invitation } from "@syncer/shared";
 import type { StatusResponse } from "../../lib/messages";
+import { getBrowserAdapter } from "../../adapters";
 import { Tabs } from "./Tabs";
 
 export function App() {
@@ -57,15 +58,22 @@ export function App() {
   }
 
   const line = statusLine();
+  const library = getBrowserAdapter().id === "firefox" ? "Zen" : "Helium";
+  const blocked = status?.legacy && status.pendingCount > 0;
 
   return (
     <main className="popup">
-      <h1>Open tabs</h1>
+      <h1>{status?.connected ? "Open tabs" : "Pair this browser"}</h1>
 
       {!status?.connected ? (
         <section className="setup">
+          {status?.legacy && <p className="warn">
+            Export and review this profile’s bookmarks before pairing again.
+            {blocked && ` Keep this profile intact. Resolve its ${status.pendingCount} pending changes or pair a clean profile.`}
+          </p>}
+          <p className="hint">Use the operator’s first code or choose <strong>Pair another browser</strong> on a paired installation.</p>
           <label htmlFor="name">Device name</label>
-          <input id="name" maxLength={128} value={name} placeholder="Helium on Ubuntu"
+          <input id="name" maxLength={128} value={name} placeholder={`${library} on Ubuntu`}
             onChange={event => setName(event.target.value)} />
           <label htmlFor="code">One-time pairing code</label>
           <input
@@ -78,11 +86,11 @@ export function App() {
               if (event.key === "Enter") void onConnect();
             }}
           />
-          <button onClick={() => void onConnect()} disabled={connecting || !code.trim() || !name.trim()}>
+          <button onClick={() => void onConnect()} disabled={blocked || connecting || !code.trim() || !name.trim()}>
             {connecting ? "Connecting…" : "Connect"}
           </button>
           {connectError ? <p className="error detail">{connectError}</p> : null}
-          <p className="hint">Connect merges and uploads this profile’s bookmarks to {status?.apiUrl}.</p>
+          <p className="hint">Connect merges this profile into the {library} bookmark library at {status?.apiUrl}. Tabs transfer manually between browsers.</p>
         </section>
       ) : (
         <>
@@ -90,20 +98,8 @@ export function App() {
           <p className="hint">{status.apiUrl}</p>
           <Tabs />
           <details>
-            <summary>Bookmarks · {line.label} · {status.pendingCount} pending</summary>
-            <dl>
-              <dt>Status</dt>
-              <dd className={line.className}>{line.label}</dd>
-
-              <dt>Device</dt>
-              <dd>{status.deviceName}</dd>
-
-              <dt>Last sync</dt>
-              <dd>{formatTime(status.lastSyncAt)}</dd>
-
-              <dt>Pending</dt>
-              <dd>{status.pendingCount}</dd>
-            </dl>
+            <summary>{library} bookmarks · <span className={line.className}>{line.label}</span> · {status.pendingCount} pending</summary>
+            <p>Last sync {formatTime(status.lastSyncAt)}</p>
 
             {status.lastError ? <p className="error detail">{status.lastError}</p> : null}
 

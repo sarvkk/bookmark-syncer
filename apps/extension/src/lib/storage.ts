@@ -1,5 +1,6 @@
+import { getBrowserAdapter } from "../adapters";
 import { browser } from "#imports";
-import type { SyncOperation } from "@syncer/shared";
+import type { DeviceRegistration, SyncOperation } from "@syncer/shared";
 
 export type SyncStatus = "unauthenticated" | "idle" | "syncing" | "error";
 
@@ -8,6 +9,7 @@ export interface SyncState {
   userId?: string;
   userToken?: string; // Legacy state only.
   paired?: boolean;
+  library?: DeviceRegistration["platform"];
   merging?: boolean;
   deviceId?: string;
   deviceToken?: string;
@@ -81,7 +83,16 @@ export async function resetState(): Promise<void> {
   await browser.storage.local.set({ [STATE_KEY]: cache });
 }
 
+export function pendingTabKey(state: SyncState) {
+  return ["pendingTabs", state.apiUrl, state.userId, state.deviceId].join(":");
+}
+
+export async function hasPendingTabs(state: SyncState): Promise<boolean> {
+  const key = pendingTabKey(state);
+  return Boolean((await browser.storage.local.get(key))[key]);
+}
+
 export function connected(state: SyncState): boolean {
-  return Boolean(state.paired && state.apiUrl === DEFAULT_API_URL &&
+  return Boolean(state.paired && state.library === getBrowserAdapter().id && state.apiUrl === DEFAULT_API_URL &&
     state.userId && state.deviceId && state.deviceToken);
 }

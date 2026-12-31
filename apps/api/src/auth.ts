@@ -88,7 +88,8 @@ export const requireDevice: MiddlewareHandler<AppEnv> = async (c, next) => {
     .select({
       id: devices.id,
       userId: devices.userId,
-      lastSeenAt: devices.lastSeenAt,
+      platform: devices.platform,
+      scopedBookmarks: devices.scopedBookmarks,
     })
     .from(devices)
     .where(eq(devices.tokenHash, devEnabled(c) ? digest : `paired:${digest}`))
@@ -99,6 +100,9 @@ export const requireDevice: MiddlewareHandler<AppEnv> = async (c, next) => {
   }
   c.set("userId", device.userId);
   c.set("deviceId", device.id);
+  const { platform } = device;
+  c.set("library", device.scopedBookmarks && (platform === "chromium" || platform === "firefox")
+    ? platform : null);
 
   await db.update(devices).set({ lastSeenAt: new Date() }).where(eq(devices.id, device.id));
 

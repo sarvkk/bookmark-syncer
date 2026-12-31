@@ -48,7 +48,7 @@ export type PullResponse = z.infer<typeof PullResponseSchema>;
 
 export const DeviceRegistrationSchema = z.object({
   name: z.string().trim().min(1).max(128),
-  platform: z.string().min(1).max(64),
+  platform: z.enum(["chromium", "firefox"]),
 });
 
 export type DeviceRegistration = z.infer<typeof DeviceRegistrationSchema>;
@@ -109,6 +109,7 @@ export const PairResponseSchema = z.object({
   userId: z.uuid(),
   deviceId: z.uuid(),
   deviceToken: PairCodeSchema,
+  library: DeviceRegistrationSchema.shape.platform,
 });
 export const InvitationSchema = z.object({
   code: PairCodeSchema,

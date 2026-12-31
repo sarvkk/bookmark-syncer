@@ -1,3 +1,5 @@
+import type { ActiveLibrary } from "@syncer/db";
+
 export interface AppEnv {
   Bindings: {
     DATABASE_URL: string;
@@ -9,5 +11,6 @@ export interface AppEnv {
   Variables: {
     userId: string;
     deviceId: string;
+    library: ActiveLibrary | null;
   };
 }

@@ -4,7 +4,7 @@ import { pullOperations, pushOperations, pairDevice, ApiError } from "./api-clie
 import { mergeLiveTree, adoptExistingBookmarks, applyRemoteOperation, deferredLimitReached } from "./applier";
 import { getBrowserAdapter } from "../adapters";
 import { serialize, resetAppliedTracking } from "./loop-guard";
-import { loadState, defaultState, DEFAULT_API_URL, connected, saveState, updateState, type SyncState } from "./storage";
+import { hasPendingTabs, loadState, defaultState, DEFAULT_API_URL, connected, saveState, updateState, type SyncState } from "./storage";
 import { applyOperation, createEmptyTree, type Tree } from "@syncer/sync";
 
 const PULL_PAGE_LIMIT = 200;
@@ -259,23 +259,22 @@ export function connectAccount(code: string, deviceName: string): Promise<Connec
   return serialize(async () => {
     try {
       const current = await loadState();
-      if (current.paired) throw new Error("Already paired. Use the original API build.");
-      if (current.apiUrl !== DEFAULT_API_URL && current.pendingOps.length) {
-        throw new Error("Pending changes belong to another API. Use the original build.");
+      if (current.paired && current.library) throw new Error("Already paired. Use the original API build.");
+      if (current.pendingOps.length || current.deferredOps.length) {
+        throw new Error("Legacy changes retained. Resolve them before pairing or use a clean profile.");
+      }
+      if (current.deviceId && await hasPendingTabs(current)) {
+        throw new Error("Pending tab upload retained. Finish it in the original build or pair a clean profile.");
       }
       const platform = getBrowserAdapter().id;
       const credentials = await pairDevice(DEFAULT_API_URL, code, deviceName, platform);
+      if (credentials.library !== platform) throw new Error("Wrong bookmark library");
       if (current.userId && current.userId !== credentials.userId) {
         throw new Error("Different account. Use a separate profile.");
       }
-      // Preserve queued changes from a legacy installation of the same account.
-      const resume = current.userId && current.deviceId && current.apiUrl === DEFAULT_API_URL &&
-        current.pendingOps.length > 0;
-      const next = resume ? structuredClone(current) : defaultState();
-      delete next.userToken;
-      for (const op of next.pendingOps) op.deviceId = credentials.deviceId;
+      // Legacy cursors, mappings and tombstones belong to the mixed log.
       await saveState({
-        ...next, ...credentials, deviceName, paired: true, merging: !resume,
+        ...defaultState(), ...credentials, deviceName, paired: true, merging: true,
       });
       return await cycle({ force: true });
     } catch (error) {

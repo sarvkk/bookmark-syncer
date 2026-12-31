@@ -62,6 +62,7 @@ export default defineBackground(() => {
       status: state.status,
       lastError: state.lastError,
       connected: connected(state),
+      legacy: Boolean(state.userId && !state.library),
       apiUrl: DEFAULT_API_URL,
       deviceName: state.deviceName,
       lastSyncAt: state.lastSyncAt,

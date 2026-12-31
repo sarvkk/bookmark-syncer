@@ -12,6 +12,7 @@ import type { SyncOperation } from "@syncer/shared";
 const DATABASE_URL = process.env.TEST_DATABASE_URL;
 
 interface TestContext {
+  library: "chromium";
   userId: string;
   deviceId: string;
   db: Database;
@@ -70,6 +71,7 @@ describe.skipIf(!DATABASE_URL)("api integration (real postgres)", () => {
     const deviceId = insertedDevices[0]!.id as string;
 
     ctx = {
+      library: "chromium",
       userId,
       deviceId,
       raw,
@@ -89,7 +91,7 @@ describe.skipIf(!DATABASE_URL)("api integration (real postgres)", () => {
       payload: { kind: "bookmark", parentId: "toolbar", title: "Example", url: "https://example.com", position: 0 },
     });
 
-    const first = await processPush(ctx.db, { userId: ctx.userId, deviceId: ctx.deviceId }, [op]);
+    const first = await processPush(ctx.db, ctx, [op]);
     expect(first.results[0]?.status).toBe("applied");
 
     const row = await ctx.db.select().from(bookmarks).where(eq(bookmarks.id, entityId)).limit(1);
@@ -99,7 +101,7 @@ describe.skipIf(!DATABASE_URL)("api integration (real postgres)", () => {
     const retrySameOp = { ...op };
     const second = await processPush(
       ctx.db,
-      { userId: ctx.userId, deviceId: ctx.deviceId },
+      ctx,
       [retrySameOp],
     );
     expect(second.results[0]?.status).toBe("duplicate");
