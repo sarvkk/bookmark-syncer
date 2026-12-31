@@ -20,11 +20,16 @@ bookmarkRoutes.use("/bookmarks/*", requireUser);
 bookmarkRoutes.get("/bookmarks/tree", async (c) => {
   const userId = c.get("userId");
   const db = getDb(c);
+  // Loopback dashboard only. Never combine roots from different libraries.
+  const library = c.req.query("library") ?? "legacy";
+  if (library !== "legacy" && library !== "chromium" && library !== "firefox") {
+    return c.json({ error: "invalid library" }, 400);
+  }
 
   const rows = await db
     .select()
     .from(bookmarks)
-    .where(and(eq(bookmarks.userId, userId), isNull(bookmarks.deletedAt)))
+    .where(and(eq(bookmarks.userId, userId), eq(bookmarks.library, library), isNull(bookmarks.deletedAt)))
     .orderBy(asc(bookmarks.position));
 
   const dtos = new Map<string, BookmarkTreeNodeDto>();
@@ -57,14 +62,13 @@ bookmarkRoutes.get("/bookmarks/tree", async (c) => {
       title: rootId,
       url: null,
       position: 0,
-      children: [...(childrenOf.get(rootId) ?? [])].sort((a, b) => a.position - b.position),
+      children: childrenOf.get(rootId) ?? [],
     };
   }
 
   for (const [parentKey, list] of childrenOf) {
-    if (!ROOT_IDS.includes(parentKey as never)) {
-      list.sort((a, b) => a.position - b.position);
-    }
+    const parent = dtos.get(parentKey);
+    if (parent) parent.children = list;
   }
 
   const response: BookmarkTreeResponse = { roots: ROOT_IDS.map(buildRoot) };

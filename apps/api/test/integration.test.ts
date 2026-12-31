@@ -12,6 +12,7 @@ import type { SyncOperation } from "@syncer/shared";
 const DATABASE_URL = process.env.TEST_DATABASE_URL;
 
 interface TestContext {
+  library: "chromium";
   userId: string;
   deviceId: string;
   db: Database;
@@ -70,6 +71,7 @@ describe.skipIf(!DATABASE_URL)("api integration (real postgres)", () => {
     const deviceId = insertedDevices[0]!.id as string;
 
     ctx = {
+      library: "chromium",
       userId,
       deviceId,
       raw,
@@ -89,7 +91,7 @@ describe.skipIf(!DATABASE_URL)("api integration (real postgres)", () => {
       payload: { kind: "bookmark", parentId: "toolbar", title: "Example", url: "https://example.com", position: 0 },
     });
 
-    const first = await processPush(ctx.db, { userId: ctx.userId, deviceId: ctx.deviceId }, [op]);
+    const first = await processPush(ctx.db, ctx, [op]);
     expect(first.results[0]?.status).toBe("applied");
 
     const row = await ctx.db.select().from(bookmarks).where(eq(bookmarks.id, entityId)).limit(1);
@@ -99,10 +101,46 @@ describe.skipIf(!DATABASE_URL)("api integration (real postgres)", () => {
     const retrySameOp = { ...op };
     const second = await processPush(
       ctx.db,
-      { userId: ctx.userId, deviceId: ctx.deviceId },
+      ctx,
       [retrySameOp],
     );
     expect(second.results[0]?.status).toBe("duplicate");
+  });
+
+  test("canonical write failure rolls back the batch and frees its claims for retry", async () => {
+    const parent = makeOp({ entityId: uid(), type: "CREATE",
+      payload: { kind: "folder", parentId: "toolbar", title: "parent", position: 0 } });
+    const child = makeOp({ entityId: uid(), type: "CREATE",
+      payload: { kind: "folder", parentId: parent.entityId, title: "fail-insert", position: 0 } });
+    await ctx.raw`ALTER TABLE bookmarks ADD CONSTRAINT fail_insert CHECK (title <> 'fail-insert')`;
+    try {
+      await expect(processPush(ctx.db, ctx, [parent, child])).rejects.toThrow();
+      expect(await ctx.raw`SELECT id FROM bookmarks WHERE id = ${parent.entityId}`).toHaveLength(0);
+      expect(await ctx.raw`SELECT seq FROM sync_operations WHERE entity_id IN
+        (${parent.entityId}, ${child.entityId})`).toHaveLength(0);
+    } finally {
+      await ctx.raw`ALTER TABLE bookmarks DROP CONSTRAINT fail_insert`;
+    }
+    const retry = await processPush(ctx.db, ctx, [parent, child]);
+    expect(retry.results.map(result => result.status)).toEqual(["applied", "applied"]);
+  });
+
+  test("exact retry repairs a missing pre-transaction CREATE row before dependent writes", async () => {
+    const entityId = uid();
+    const create = makeOp({ entityId, type: "CREATE",
+      payload: { kind: "folder", parentId: "toolbar", title: "lost", position: 0 } });
+    await processPush(ctx.db, ctx, [create]);
+    await ctx.raw`DELETE FROM bookmarks WHERE id = ${entityId}`;
+    const result = await processPush(ctx.db, ctx, [
+      create,
+      makeOp({ entityId, type: "UPDATE", payload: { title: "repaired" } }),
+      makeOp({ entityId, type: "DELETE", payload: {} }),
+      create,
+    ]);
+    expect(result.results.map(r => r.status)).toEqual(["duplicate", "applied", "applied", "duplicate"]);
+    const [row] = await ctx.db.select().from(bookmarks).where(eq(bookmarks.id, entityId));
+    expect(row?.title).toBe("repaired");
+    expect(row?.deletedAt).toBeInstanceOf(Date);
   });
 
   test("UPDATE and MOVE are applied in order; tombstones survive DELETE vs UPDATE", async () => {

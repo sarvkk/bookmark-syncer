@@ -16,6 +16,7 @@ interface ImportMeta {
 declare const Bun: {
   serve(options: {
     port: number;
+    hostname: string;
     fetch: (req: Request) => Response | Promise<Response>;
   }): { port: number };
 };

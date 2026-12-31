@@ -44,12 +44,16 @@ try {
 // Mirror how Cloudflare Workers injects bindings into the fetch handler.
 const bindings = {
   DATABASE_URL: process.env.DATABASE_URL!,
+  BOOTSTRAP_SECRET: process.env.BOOTSTRAP_SECRET ?? dotEnv.BOOTSTRAP_SECRET,
+  PERSONAL_EMAIL: process.env.PERSONAL_EMAIL ?? dotEnv.PERSONAL_EMAIL,
+  localDevelopment: (process.env.ENABLE_DEV_AUTH ?? dotEnv.ENABLE_DEV_AUTH) === "1",
   ...(dotEnv.DISABLE_DEV_AUTH ? { DISABLE_DEV_AUTH: dotEnv.DISABLE_DEV_AUTH } : {}),
   ...(process.env.DISABLE_DEV_AUTH ? { DISABLE_DEV_AUTH: process.env.DISABLE_DEV_AUTH } : {}),
 };
 
 const server = Bun.serve({
   port,
+  hostname: "127.0.0.1",
   fetch: (request) => app.fetch(request, bindings),
 });
 

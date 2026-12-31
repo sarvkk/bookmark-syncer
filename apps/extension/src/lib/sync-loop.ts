@@ -1,19 +1,16 @@
-import {
-  MAX_OPERATIONS_PER_PUSH,
-  type SyncOperation,
-} from "@syncer/shared";
-import { buildMirrorTree, type MirrorBuildResult } from "./tree-mirror";
-import { pullOperations, pushOperations, devRegister, registerDevice, ApiError } from "./api-client";
-import { adoptExistingBookmarks, applyRemoteOperation, deferredLimitReached } from "./applier";
+import { buildMirrorTree } from "./tree-mirror";
+import { pullOperations, pushOperations, pairDevice, ApiError } from "./api-client";
+import { mergeLiveTree, adoptExistingBookmarks, applyRemoteOperation } from "./applier";
 import { getBrowserAdapter } from "../adapters";
-import { resetAppliedTracking } from "./loop-guard";
-import { loadState, resetSyncProgress, saveState, updateState, type SyncState } from "./storage";
-import type { Tree } from "@syncer/sync";
+import { serialize, resetAppliedTracking } from "./loop-guard";
+import { hasPendingTabs, loadState, defaultState, DEFAULT_API_URL, connected, saveState, updateState, type SyncState } from "./storage";
+import { applyOperation, createEmptyTree } from "@syncer/sync";
 
 const PULL_PAGE_LIMIT = 200;
 const PULL_PAGE_SAFETY = 25;
 
-let running = false;
+// Bound the size of each server transaction.
+const PUSH_BATCH = 5;
 
 export interface CycleResult {
   ok: boolean;
@@ -23,40 +20,47 @@ export interface CycleResult {
 }
 
 export interface CycleOptions {
-  /** Pull and apply remote operations without pushing anything. */
-  skipPush?: boolean;
   /** Bypass the backoff cooloff (manual "Sync now", connect flow). */
   force?: boolean;
 }
 
 const BACKOFF_MS = 90_000;
 
-function isConfigured(state: SyncState): boolean {
-  return Boolean(state.userId && state.userToken && state.deviceId && state.deviceToken);
+async function initialMerge(state: SyncState): Promise<void> {
+  const tree = createEmptyTree();
+  let cursor = 0;
+  for (;;) {
+    const page = await pullOperations(state, cursor, PULL_PAGE_LIMIT);
+    for (const op of page.operations) {
+      if (op.userId !== state.userId || applyOperation(tree, op).status === "deferred") {
+        throw new Error("Incomplete remote history");
+      }
+    }
+    if (page.hasMore && page.cursor <= cursor) throw new Error("Invalid pull cursor");
+    cursor = page.cursor;
+    if (!page.hasMore) break;
+  }
+
+  // Commit mappings, cursor and outbound creates together. If interrupted,
+  // the next attempt matches any browser writes already made.
+  const draft = structuredClone(state);
+  for (const node of tree.values()) {
+    if (node.deleted) draft.deletedIds[node.id] = true;
+  }
+  draft.rootMapping = await getBrowserAdapter().resolveRoots();
+  if (Object.values(draft.rootMapping).some((id) => !id)) throw new Error("Missing bookmark root");
+  await mergeLiveTree(draft, tree);
+  await adoptExistingBookmarks(draft, draft.userId!, draft.deviceId!);
+  draft.lastCursor = cursor;
+  draft.merging = false;
+  await saveState(draft);
 }
 
-async function resolveRootMapping(): Promise<void> {
-  await updateState(async (current) => {
-    const needsResolve = Object.values(current.rootMapping).every((value) => !value);
-    if (!needsResolve) return;
-    const adapter = getBrowserAdapter();
-    current.rootMapping = await adapter.resolveRoots();
-  });
+export function runSyncCycle(options: CycleOptions = {}): Promise<CycleResult> {
+  return serialize(() => cycle(options));
 }
 
-/**
- * One full synchronization pass: push local pending operations, then pull and
- * apply remote operations incrementally. Safe to call concurrently; the
- * second caller exits immediately. All remote application goes through the
- * loop guard so browser events caused by this function are not re-enqueued.
- *
- * After server (5xx) or network failures, automatic cycles back off briefly
- * so an unreachable or unmigrated database does not become endless retry
- * spam. Manual syncs bypass the cooloff.
- */
-export async function runSyncCycle(options: CycleOptions = {}): Promise<CycleResult> {
-  if (running) return { ok: true, pushed: 0, pulled: 0 };
-
+async function cycle(options: CycleOptions): Promise<CycleResult> {
   const preflight = await loadState();
   if (
     !options.force &&
@@ -66,7 +70,6 @@ export async function runSyncCycle(options: CycleOptions = {}): Promise<CycleRes
     return { ok: false, error: "backing off", pushed: 0, pulled: 0 };
   }
 
-  running = true;
   resetAppliedTracking();
 
   let pushed = 0;
@@ -74,39 +77,28 @@ export async function runSyncCycle(options: CycleOptions = {}): Promise<CycleRes
 
   try {
     const initialState = await loadState();
-    if (!isConfigured(initialState)) {
+    if (!connected(initialState)) {
       return { ok: false, error: "not configured", pushed: 0, pulled: 0 };
     }
 
-    await resolveRootMapping();
     await updateState((current) => {
       current.status = "syncing";
       current.lastError = undefined;
     });
 
-    const auth = {
-      apiUrl: initialState.apiUrl,
-      userId: initialState.userId!,
-      userToken: initialState.userToken!,
-      deviceId: initialState.deviceId!,
-      deviceToken: initialState.deviceToken!,
-    };
+    if (initialState.merging) await initialMerge(initialState);
+    pushed = await pushPending();
 
-    if (!options.skipPush) {
-      pushed = await pushPending();
-    }
-
-    const pullOutcome = await pullAndApply();
-
+    pulled = await pullAndApply();
+    const rejected = (await loadState()).rejectedOps.length;
+    const error = rejected ? `${rejected} rejected changes kept locally. Review and back up your bookmarks.` : undefined;
     await updateState((current) => {
-      current.status = "idle";
+      current.status = error ? "error" : "idle";
       current.lastSyncAt = Date.now();
       current.nextAttemptAt = undefined;
-      if (pullOutcome.error) current.lastError = pullOutcome.error;
+      current.lastError = error;
     });
-
-    pulled = pullOutcome.pulled;
-    return { ok: !pullOutcome.error, error: pullOutcome.error, pushed, pulled };
+    return { ok: !error, error, pushed, pulled };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const retryable = error instanceof ApiError && (error.status === 0 || error.status >= 500);
@@ -116,70 +108,45 @@ export async function runSyncCycle(options: CycleOptions = {}): Promise<CycleRes
       if (retryable) current.nextAttemptAt = Date.now() + BACKOFF_MS;
     });
     return { ok: false, error: message, pushed, pulled };
-  } finally {
-    running = false;
   }
 }
 
-/** Pushes pending + deferred operations in FIFO order; drops dead letters. */
+/** Only locally authored operations belong on push. */
 async function pushPending(): Promise<number> {
   let totalPushed = 0;
 
   while (true) {
     const state = await loadState();
-    const batch: SyncOperation[] = [];
-    for (const deferred of state.deferredOps) {
-      if (batch.length >= MAX_OPERATIONS_PER_PUSH) break;
-      batch.push(deferred.operation);
-    }
-    for (const op of state.pendingOps) {
-      if (batch.length >= MAX_OPERATIONS_PER_PUSH) break;
-      batch.push(op);
-    }
+    const batch = state.pendingOps.slice(0, PUSH_BATCH);
     if (batch.length === 0) break;
 
     const response = await pushOperations(
       {
         apiUrl: state.apiUrl,
         userId: state.userId!,
-        userToken: state.userToken!,
         deviceId: state.deviceId!,
         deviceToken: state.deviceToken!,
       },
       batch,
     );
-    const acked = new Set<string>();
-    const rejected = new Set<string>();
-
-    for (const result of response.results) {
-      if (result.status === "rejected") {
-        rejected.add(result.operationId);
-        console.warn("operation rejected:", result.reason);
-      } else {
-        acked.add(result.operationId);
-        totalPushed += 1;
-      }
+    const expected = new Set(batch.map(op => op.operationId));
+    if (response.results.some(result => !expected.delete(result.operationId)) || expected.size) {
+      throw new Error("Invalid upload acknowledgement");
     }
-
-    state.pendingOps = state.pendingOps.filter((op) => !acked.has(op.operationId) && !rejected.has(op.operationId));
-    state.deferredOps = state.deferredOps.filter((deferred) => {
-      const id = deferred.operation.operationId;
-      return !acked.has(id) && !rejected.has(id);
-    });
+    // Rejections are terminal validation failures. Keep them for recovery
+    // without blocking subsequent batches or the pull phase.
+    const rejected = new Set(response.results.filter(r => r.status === "rejected").map(r => r.operationId));
+    state.rejectedOps.push(...batch.filter(op => rejected.has(op.operationId)));
+    state.pendingOps = state.pendingOps.slice(batch.length);
+    totalPushed += batch.length - rejected.size;
     await saveState(state);
-
-    if (acked.size === 0) break;
   }
 
   return totalPushed;
 }
 
-interface PullOutcome {
-  pulled: number;
-  error?: string;
-}
-
-async function pullAndApply(): Promise<PullOutcome> {
+async function pullAndApply(): Promise<number> {
+  await drainDeferred();
   let cursorState = await loadState();
   let cursor = cursorState.lastCursor;
   let pulledTotal = 0;
@@ -189,7 +156,6 @@ async function pullAndApply(): Promise<PullOutcome> {
       {
         apiUrl: cursorState.apiUrl,
         userId: cursorState.userId!,
-        userToken: cursorState.userToken!,
         deviceId: cursorState.deviceId!,
         deviceToken: cursorState.deviceToken!,
       },
@@ -198,73 +164,44 @@ async function pullAndApply(): Promise<PullOutcome> {
     );
 
     const state = await loadState();
-    const mirror = await buildMirrorTree(state);
-
-    for (const op of response.operations) {
-      // Operations originating from this device were already applied locally
-      // before being pushed; replaying them would only cause churn.
-      if (op.deviceId === state.deviceId) continue;
-
-      try {
-        const outcome = await applyRemoteOperation(state, mirror.tree, op);
-        if (outcome === "deferred") {
-          bufferDeferred(state, op);
-        }
-      } catch (error) {
-        console.warn("failed to apply remote operation, buffering for retry:", String(error));
-        // The engine tree may be partially mutated; re-buffering is safe
-        // because every effect execution is idempotent.
-        bufferDeferred(state, op);
-      }
-    }
-
-    cursor = response.cursor;
+    if (!response.operations.length) break;
+    // Checkpoint the cursor with the entire ordered page. A browser failure
+    // leaves the failed operation and its successors together across restarts.
+    state.deferredOps = response.operations.map(operation => ({ operation, attempts: 0 }));
+    state.lastCursor = cursor = response.cursor;
+    await saveState(state);
+    await drainDeferred();
     pulledTotal += response.operations.length;
-
-    await updateState((current) => {
-      current.lastCursor = Math.max(current.lastCursor, cursor);
-    });
-    cursorState = await loadState();
-
     if (!response.hasMore) break;
+    cursorState = await loadState();
   }
-
-  await retryDeferredOnce();
-  return { pulled: pulledTotal };
+  return pulledTotal;
 }
 
-function bufferDeferred(state: SyncState, op: SyncOperation): void {
-  const existing = state.deferredOps.find((d) => d.operation.operationId === op.operationId);
-  if (existing) {
-    existing.attempts += 1;
-  } else {
-    state.deferredOps.push({ operation: op, attempts: 1 });
-  }
-}
-
-/**
- * Second pass after a full pull: dependencies that arrived later in the same
- * cycle are now visible locally.
- */
-async function retryDeferredOnce(): Promise<void> {
+async function drainDeferred(): Promise<void> {
   const state = await loadState();
-  if (state.deferredOps.length === 0) return;
-
-  const mirror: MirrorBuildResult = await buildMirrorTree(state);
-  const tree: Tree = mirror.tree;
-  const remaining = [...state.deferredOps];
-  state.deferredOps = [];
-
-  for (const deferred of remaining) {
-    const outcome = await applyRemoteOperation(state, tree, deferred.operation);
-    if (outcome === "deferred") {
-      deferred.attempts += 1;
-      if (!deferredLimitReached(deferred.attempts)) {
-        state.deferredOps.push(deferred);
-      } else {
-        console.warn("dead-lettering deferred operation", deferred.operation.operationId);
+  if (!state.deferredOps.length) return;
+  let { tree } = await buildMirrorTree(state);
+  while (state.deferredOps.length) {
+    const entry = state.deferredOps[0]!;
+    const op = entry.operation;
+    const own = op.deviceId === state.deviceId;
+    if (!own || (op.type !== "CREATE" && state.idToBrowser[op.entityId])) {
+      try {
+        if (await applyRemoteOperation(state, tree, op) === "deferred") {
+          throw new Error("Missing bookmark dependency");
+        }
+      } catch {
+        // The engine mutates its mirror before browser writes complete.
+        // Retry once against the real tree, without exposing private URLs.
+        entry.attempts++;
+        await saveState(state);
+        if (entry.attempts > 1) throw new Error("Bookmark apply failed. Changes retained for retry.");
+        tree = (await buildMirrorTree(state)).tree;
+        continue;
       }
     }
+    state.deferredOps.shift();
   }
   await saveState(state);
 }
@@ -274,59 +211,30 @@ export interface ConnectResult {
   error?: string;
 }
 
-/**
- * Development authentication flow: exchange an email for tokens via the dev
- * endpoint, register this installation as a device, then perform the initial
- * synchronization.
- *
- * Order matters: remote operations are pulled and applied BEFORE existing
- * local bookmarks are adopted, so bookmarks that already exist under the
- * account are matched through identity mappings instead of duplicated.
- */
-export async function connectAccount(email: string): Promise<ConnectResult> {
-  try {
-    const adapter = getBrowserAdapter();
-    const platform = adapter.id;
-    const deviceName = `${platform}-${(navigator.platform || "device").toLowerCase()}`;
-
-    // Forget any previous account, device identity, cursor and mappings so a
-    // reconnect (or a server-side wipe) always starts from clean state.
-    await resetSyncProgress();
-    const current = await loadState();
-    void current;
-
-    const registration = await devRegister(current.apiUrl, email);
-
-    await updateState((c) => {
-      c.userId = registration.userId;
-      c.userToken = registration.userToken;
-    });
-
-    const credentials = await registerDevice(
-      { ...current, userId: registration.userId, userToken: registration.userToken },
-      deviceName,
-      platform,
-    );
-
-    await updateState((c) => {
-      c.deviceId = credentials.deviceId;
-      c.deviceToken = credentials.deviceToken;
-      c.deviceName = deviceName;
-      c.status = "idle";
-    });
-
-    await resolveRootMapping();
-
-    const initialPull = await runSyncCycle({ skipPush: true });
-    if (!initialPull.ok) {
-      console.warn("initial pull had errors:", initialPull.error);
+export function connectAccount(code: string, deviceName: string): Promise<ConnectResult> {
+  return serialize(async () => {
+    try {
+      const current = await loadState();
+      if (current.paired && current.library) throw new Error("Already paired. Use the original API build.");
+      if (current.pendingOps.length || current.rejectedOps.length || current.deferredOps.length) {
+        throw new Error("Legacy changes retained. Resolve them before pairing or use a clean profile.");
+      }
+      if (current.deviceId && await hasPendingTabs(current)) {
+        throw new Error("Pending tab upload retained. Finish it in the original build or pair a clean profile.");
+      }
+      const platform = getBrowserAdapter().id;
+      const credentials = await pairDevice(DEFAULT_API_URL, code, deviceName, platform);
+      if (credentials.library !== platform) throw new Error("Wrong bookmark library");
+      if (current.userId && current.userId !== credentials.userId) {
+        throw new Error("Different account. Use a separate profile.");
+      }
+      // Legacy cursors, mappings and tombstones belong to the mixed log.
+      await saveState({
+        ...defaultState(), ...credentials, deviceName, paired: true, merging: true,
+      });
+      return await cycle({ force: true });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
-
-    await adoptExistingBookmarks(registration.userId, credentials.deviceId);
-
-    const finalCycle = await runSyncCycle({ force: true });
-    return finalCycle.ok ? { ok: true } : { ok: false, error: finalCycle.error };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+  });
 }

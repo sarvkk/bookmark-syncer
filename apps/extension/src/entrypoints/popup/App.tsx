@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { browser } from "#imports";
+import { InvitationSchema, type Invitation } from "@syncer/shared";
 import type { StatusResponse } from "../../lib/messages";
+import { getBrowserAdapter } from "../../adapters";
+import { Tabs } from "./Tabs";
 
 export function App() {
+  const [name, setName] = useState("");
   const [status, setStatus] = useState<StatusResponse | null>(null);
-  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [invite, setInvite] = useState<Invitation>();
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string>();
 
@@ -20,13 +25,14 @@ export function App() {
   }, [refresh]);
 
   async function onConnect() {
-    if (!email.trim()) return;
+    if (!code.trim() || !name.trim()) return;
     setConnecting(true);
     setConnectError(undefined);
     const response = (await browser.runtime.sendMessage({
       type: "CONNECT",
-      email: email.trim(),
+      code: code.trim(), name: name.trim(),
     })) as StatusResponse | undefined;
+    setCode("");
     setConnecting(false);
     if (response) {
       setStatus(response);
@@ -52,51 +58,71 @@ export function App() {
   }
 
   const line = statusLine();
+  const library = getBrowserAdapter().id === "firefox" ? "Zen" : "Helium";
+  const blocked = status?.legacy && status.pendingCount > 0;
 
   return (
     <main className="popup">
-      <h1>Bookmark Sync</h1>
+      <h1>{status?.connected ? "Open tabs" : "Pair this browser"}</h1>
 
       {!status?.connected ? (
         <section className="setup">
-          <label htmlFor="email">Account email</label>
+          {status?.legacy && <p className="warn">
+            Export and review this profile’s bookmarks before pairing again.
+            {blocked && ` Keep this profile intact. Resolve its ${status.pendingCount} pending changes or pair a clean profile.`}
+          </p>}
+          <p className="hint">Use the operator’s first code or choose <strong>Pair another browser</strong> on a paired installation.</p>
+          <label htmlFor="name">Device name</label>
+          <input id="name" maxLength={128} value={name} placeholder={`${library} on Ubuntu`}
+            onChange={event => setName(event.target.value)} />
+          <label htmlFor="code">One-time pairing code</label>
           <input
-            id="email"
-            type="email"
-            placeholder="you@example.com"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
+            id="code"
+            type="password" autoComplete="off"
+            placeholder="Paste invitation"
+            value={code}
+            onChange={(event) => setCode(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter") void onConnect();
             }}
           />
-          <button onClick={() => void onConnect()} disabled={connecting || !email.trim()}>
+          <button onClick={() => void onConnect()} disabled={blocked || connecting || !code.trim() || !name.trim()}>
             {connecting ? "Connecting…" : "Connect"}
           </button>
           {connectError ? <p className="error detail">{connectError}</p> : null}
-          <p className="hint">Development authentication — no password yet.</p>
+          <p className="hint">Connect merges this profile into the {library} bookmark library at {status?.apiUrl}. Tabs transfer manually between browsers.</p>
         </section>
       ) : (
         <>
-          <dl>
-            <dt>Status</dt>
-            <dd className={line.className}>{line.label}</dd>
+          <strong>{status.deviceName}</strong>
+          <p className="hint">{status.apiUrl}</p>
+          <Tabs />
+          <details>
+            <summary>{library} bookmarks · <span className={line.className}>{line.label}</span> · {status.pendingCount} pending</summary>
+            <p>Last sync {formatTime(status.lastSyncAt)}</p>
 
-            <dt>Device</dt>
-            <dd>{status.deviceName}</dd>
+            {status.lastError ? <p className="error detail">{status.lastError}</p> : null}
 
-            <dt>Last sync</dt>
-            <dd>{formatTime(status.lastSyncAt)}</dd>
-
-            <dt>Pending</dt>
-            <dd>{status.pendingCount}</dd>
-          </dl>
-
-          {status.lastError ? <p className="error detail">{status.lastError}</p> : null}
-
-          <button onClick={() => void onSyncNow()} disabled={status.status === "syncing"}>
-            Sync now
-          </button>
+            <button onClick={() => void onSyncNow()} disabled={status.status === "syncing"}>
+              Sync now
+            </button>
+          </details>
+          <button onClick={async () => {
+            setInvite(undefined);
+            setConnectError(undefined);
+            try {
+              setInvite(InvitationSchema.parse(await browser.runtime.sendMessage({ type: "INVITE" })));
+            } catch {
+              setConnectError("Could not create invitation.");
+            }
+          }}>Pair another browser</button>
+          {invite && invite.expiresAt > Date.now() && (
+            <p style={{ overflowWrap: "anywhere", userSelect: "text" }}>
+              Single use until {new Date(invite.expiresAt).toLocaleTimeString()}<br />
+              <code>{invite.code}</code>
+            </p>
+          )}
+          {connectError && <p className="error detail">{connectError}</p>}
         </>
       )}
     </main>

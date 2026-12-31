@@ -32,7 +32,13 @@ export function randomToken(): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function bearerToken(c: Context<AppEnv>): string | null {
+export function devEnabled(c: Context<AppEnv>): boolean {
+  return c.env?.localDevelopment === true && !c.env.DISABLE_DEV_AUTH &&
+    !c.env.BOOTSTRAP_SECRET && !c.env.PERSONAL_EMAIL &&
+    ["localhost", "127.0.0.1"].includes(new URL(c.req.url).hostname);
+}
+
+export function bearerToken(c: Context<AppEnv>): string | null {
   const header = c.req.header("authorization");
   if (!header) return null;
   const match = /^Bearer\s+(.+)$/i.exec(header);
@@ -49,6 +55,7 @@ export const requireUser: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (!token) {
     return c.json({ error: "missing bearer token" }, 401);
   }
+  if (!devEnabled(c)) return c.json({ error: "unauthorized" }, 401);
   const db = getDb(c);
   const rows = await db
     .select({ id: users.id })
@@ -76,14 +83,16 @@ export const requireDevice: MiddlewareHandler<AppEnv> = async (c, next) => {
     return c.json({ error: "missing device credentials" }, 401);
   }
   const db = getDb(c);
+  const digest = await sha256Hex(token);
   const rows = await db
     .select({
       id: devices.id,
       userId: devices.userId,
-      lastSeenAt: devices.lastSeenAt,
+      platform: devices.platform,
+      scopedBookmarks: devices.scopedBookmarks,
     })
     .from(devices)
-    .where(eq(devices.tokenHash, await sha256Hex(token)))
+    .where(eq(devices.tokenHash, devEnabled(c) ? digest : `paired:${digest}`))
     .limit(1);
   const device = rows[0];
   if (!device || device.id !== deviceId || device.userId !== userId) {
@@ -91,6 +100,9 @@ export const requireDevice: MiddlewareHandler<AppEnv> = async (c, next) => {
   }
   c.set("userId", device.userId);
   c.set("deviceId", device.id);
+  const { platform } = device;
+  c.set("library", device.scopedBookmarks && (platform === "chromium" || platform === "firefox")
+    ? platform : null);
 
   await db.update(devices).set({ lastSeenAt: new Date() }).where(eq(devices.id, device.id));
 

@@ -35,3 +35,29 @@ describe("api smoke", () => {
     expect(body.error).toBe("not found");
   });
 });
+
+test("public and unconfigured endpoints fail closed before database access", async () => {
+  const post = (path: string, bindings: Record<string, unknown>) =>
+    app.request("https://sync.example.org/auth/" + path, {
+      method: "POST", headers: { "cf-connecting-ip": "smoke" },
+    }, bindings);
+  expect((await post("dev/register", {})).status).toBe(404);
+  expect((await post("dev/register", { localDevelopment: true })).status).toBe(404);
+  expect((await post("bootstrap", {})).status).toBe(404);
+  expect((await post("bootstrap", { BOOTSTRAP_SECRET: "short", PERSONAL_EMAIL: "a@example.org" })).status).toBe(404);
+  expect((await post("invite", {})).status).toBe(401);
+  expect((await post("pair", {})).status).toBe(400);
+  expect((await app.request("/devices", { headers: { authorization: "Bearer legacy" } })).status).toBe(401);
+});
+
+test("snapshot routes require paired credentials and rate limit requests", async () => {
+  for (const method of ["POST", "GET", "DELETE"]) {
+    expect((await app.request("/tabs", { method })).status).toBe(401);
+  }
+  expect((await app.request("/tabs/" + crypto.randomUUID())).status).toBe(401);
+  const headers = { "cf-connecting-ip": "tabs-limit" };
+  for (let i = 0; i < 60; i++) {
+    expect((await app.request("/tabs", { headers })).status).toBe(401);
+  }
+  expect((await app.request("/tabs", { headers })).status).toBe(429);
+});

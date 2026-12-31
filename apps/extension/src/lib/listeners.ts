@@ -1,7 +1,7 @@
 import { browser } from "#imports";
-import { newId, type CreatePayload, type SyncOperation } from "@syncer/shared";
-import { isApplyingRemotely, wasAppliedBySync } from "./loop-guard";
-import { loadState, updateState, type SyncState } from "./storage";
+import { newId, type CreatePayload } from "@syncer/shared";
+import { consumeEvent, serialize } from "./loop-guard";
+import { connected, loadState, updateState, type SyncState } from "./storage";
 import { kindOf as classifyNode } from "./tree-mirror";
 
 interface BookmarkEventNode {
@@ -20,29 +20,25 @@ interface BookmarkEventNode {
  */
 export function registerBookmarkListeners(): void {
   browser.bookmarks.onCreated.addListener((id, bookmark) => {
-    void handleCreated(id, bookmark as unknown as BookmarkEventNode);
+    void serialize(() => handleCreated(id, bookmark as unknown as BookmarkEventNode));
   });
 
   browser.bookmarks.onChanged.addListener((id, changeInfo) => {
-    void handleChange(id, changeInfo);
+    if (!consumeEvent("change:" + id, changeInfo)) void serialize(() => handleChange(id, changeInfo));
   });
 
   browser.bookmarks.onMoved.addListener((id, moveInfo) => {
-    void handleMove(id, moveInfo);
+    if (!consumeEvent("move:" + id, moveInfo)) void serialize(() => handleMove(id, moveInfo));
   });
 
   browser.bookmarks.onRemoved.addListener((id, removeInfo) => {
-    void handleRemove(id, removeInfo as unknown as { node: BookmarkEventNode });
+    void serialize(() => handleRemove(id, removeInfo as unknown as { node: BookmarkEventNode }));
   });
 }
 
-function isSyncGenerated(browserId: string): boolean {
-  return isApplyingRemotely() || wasAppliedBySync(browserId);
-}
-
 async function handleCreated(browserId: string, bookmark: BookmarkEventNode): Promise<void> {
-  if (!browserId || isSyncGenerated(browserId)) return;
   const state = await loadState();
+  if (!connected(state) || state.merging) return;
 
   const parentBrowserId = bookmark.parentId ?? "";
   const parentGlobalId = state.browserToId[parentBrowserId];
@@ -94,8 +90,8 @@ async function handleChange(
   browserId: string,
   changeInfo: { title: string; url?: string },
 ): Promise<void> {
-  if (isSyncGenerated(browserId)) return;
   const state = await loadState();
+  if (!connected(state) || state.merging) return;
   const entityId = state.browserToId[browserId];
   if (!entityId || !state.idToBrowser[entityId]) return;
 
@@ -119,8 +115,8 @@ async function handleMove(
   browserId: string,
   moveInfo: { parentId: string; index: number },
 ): Promise<void> {
-  if (isSyncGenerated(browserId)) return;
   const state = await loadState();
+  if (!connected(state) || state.merging) return;
   const entityId = state.browserToId[browserId];
   if (!entityId) return;
 
@@ -144,13 +140,13 @@ async function handleMove(
 }
 
 async function handleRemove(browserId: string, removeInfo: { node: BookmarkEventNode }): Promise<void> {
-  if (isSyncGenerated(browserId)) return;
   const state = await loadState();
+  if (!connected(state) || state.merging) return;
   const entityId = state.browserToId[browserId];
 
   await updateState((current) => {
-    purgeMappings(current, browserId, removeInfo.node);
-    if (entityId && current.idToBrowser[entityId] !== undefined) {
+    purgeMappings(current, browserId, removeInfo.node ?? { id: browserId, title: "" });
+    if (entityId) {
       current.pendingOps.push({
         operationId: newId(),
         userId: current.userId!,
@@ -166,7 +162,10 @@ async function handleRemove(browserId: string, removeInfo: { node: BookmarkEvent
 
 function purgeMappings(state: SyncState, browserId: string, node: BookmarkEventNode): void {
   const globalId = state.browserToId[browserId];
-  if (globalId) delete state.idToBrowser[globalId];
+  if (globalId) {
+    state.deletedIds[globalId] = true;
+    delete state.idToBrowser[globalId];
+  }
   delete state.browserToId[browserId];
   for (const child of node.children ?? []) {
     const childNode = child as BookmarkEventNode;

@@ -1,7 +1,8 @@
-import { relations } from "drizzle-orm";
+import { relations, sql } from "drizzle-orm";
 import {
   bigint,
   bigserial,
+  boolean,
   index,
   jsonb,
   pgEnum,
@@ -12,6 +13,9 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+
+export const bookmarkLibrary = pgEnum("bookmark_library", ["legacy", "chromium", "firefox"]);
+export type ActiveLibrary = Exclude<typeof bookmarkLibrary.enumValues[number], "legacy">;
 
 export const entityKind = pgEnum("entity_kind", ["bookmark", "folder"]);
 
@@ -41,6 +45,7 @@ export const devices = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
+    scopedBookmarks: boolean("scoped_bookmarks").notNull().default(false),
     platform: text("platform").notNull(),
     tokenHash: text("token_hash").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -69,6 +74,7 @@ export const bookmarks = pgTable(
     userId: uuid("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
+    library: bookmarkLibrary("library").notNull().default("legacy"),
     kind: entityKind("kind").notNull(),
     title: text("title").notNull().default(""),
     url: text("url"),
@@ -81,7 +87,9 @@ export const bookmarks = pgTable(
   },
   (table) => [
     index("bookmarks_user_parent_idx").on(table.userId, table.parentId, table.position),
+    index("bookmarks_user_parent_library_idx").on(table.userId, table.library, table.parentId, table.position),
     index("bookmarks_user_root_idx").on(table.userId, table.rootId, table.position),
+    index("bookmarks_user_root_library_idx").on(table.userId, table.library, table.rootId, table.position),
   ],
 );
 
@@ -95,6 +103,9 @@ export const syncOperations = pgTable(
   "sync_operations",
   {
     seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    library: bookmarkLibrary("library").notNull().default("legacy"),
+    // Reserve a new UUID in the same statement as the first log entry.
+    claimsEntity: boolean("claims_entity").notNull().default(false),
     operationId: uuid("operation_id").notNull(),
     userId: uuid("user_id")
       .notNull()
@@ -109,8 +120,10 @@ export const syncOperations = pgTable(
     receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    uniqueIndex("sync_operations_entity_claim").on(table.entityId).where(sql`${table.claimsEntity}`),
     uniqueIndex("sync_operations_operation_id_unique").on(table.operationId),
     index("sync_operations_user_seq_idx").on(table.userId, table.seq),
+    index("sync_operations_user_seq_library_idx").on(table.userId, table.library, table.seq),
     index("sync_operations_entity_idx").on(table.userId, table.entityId),
   ],
 );
@@ -165,3 +178,10 @@ export type UserRow = typeof users.$inferSelect;
 export type DeviceRow = typeof devices.$inferSelect;
 export type BookmarkRow = typeof bookmarks.$inferSelect;
 export type SyncOperationRow = typeof syncOperations.$inferSelect;
+
+// A device owns exactly one replaceable snapshot. Ownership follows devices.userId.
+export const tabSnapshots = pgTable("tab_snapshots", {
+  deviceId: uuid("device_id").primaryKey().references(() => devices.id, { onDelete: "cascade" }),
+  tabs: jsonb("tabs").notNull(),
+  savedAt: timestamp("saved_at", { withTimezone: true }).notNull().defaultNow(),
+});

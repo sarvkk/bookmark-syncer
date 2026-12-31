@@ -10,16 +10,15 @@ Browser bookmark IDs are **profile-local** and never used as global identity.
 
 ```text
 global entity ID (uuid)
-        ├── Chromium local node id   (extension storage mapping)
-        ├── Firefox local node id    (extension storage mapping)
-        └── Zen local node id        (same Firefox mapping)
+        ├── Zen on Ubuntu local node id
+        └── Zen on CachyOS local node id
 ```
 
 | Identifier | Scope | Lifetime |
 | --- | --- | --- |
 | `userId` | account | forever |
 | `deviceId` | one extension installation | until device removed |
-| `entityId` | one bookmark/folder across all browsers | forever (tombstoned on delete) |
+| `entityId` | one bookmark/folder within one library | forever (tombstoned on delete) |
 | `operationId` | one synchronization operation | forever (log + idempotency key) |
 
 Root folders are *not* entities because browsers expose different root
@@ -29,7 +28,7 @@ structures. The protocol defines three canonical root slots — `toolbar`,
 * **Chromium** (`folderType` when available, title fallback): `toolbar` →
   Bookmarks bar, `other` → Other bookmarks. There is no menu-bar folder, so
   `menu` maps to the bookmarks bar.
-* **Firefox/Zen** (stable id suffixes, locale-independent): `toolbar______`
+* **Firefox/Zen** (stable id suffixes, locale-independent): `toolbar_____`
   / `menu________` / `unfiled_____`.
 
 Adapters live in `apps/extension/src/adapters/`. Supporting a new browser
@@ -65,7 +64,7 @@ pull ops after lastCursor → apply through engine → browser mutations
 ## 3. Determinism and conflicts
 
 The server assigns each accepted operation a monotonic `seq` at arrival.
-Every device replays the same total order via `/sync/pull?cursor=N`, so the
+Devices in one library replay the same total order via `/sync/pull?cursor=N`, so the
 **last operation in server sequence wins** — a well-defined LWW variant that
 requires no clock synchronization between devices.
 
@@ -79,7 +78,7 @@ Deterministic engine rules (`packages/sync/src/engine.ts`, unit-tested):
 | folder DELETE | cascades to entire subtree |
 | concurrent MOVEs | both applied in seq order; final position = later op's request clamped into range |
 | move folder into own descendant | rejected (`cycle`) |
-| out-of-order arrival | engine returns `deferred`; caller retries once dependencies exist, with a dead-letter cap |
+| out-of-order arrival | engine returns `deferred` and the extension retains the ordered remainder of the page |
 | positions | dense indices over live siblings; insertion shifts later siblings |
 
 Because application is a pure function of `(tree, op)` and the op order is
@@ -91,67 +90,82 @@ The API applies accepted operations to the materialized `bookmarks` table
 using the **same engine package** as devices (`apps/api/src/sync-service.ts`),
 loading only the required slice of state (parent chain, sibling sets,
 subtree). The operation log is authoritative; the table is a derived view
-that serves bootstrap and the dashboard.
+that serves the development dashboard.
 
-**Consistency note:** the Neon HTTP driver has no interactive transactions,
-so "append to log" and "apply to table" are separate statements. A crash
-between them leaves the table stale but the log complete — replay converges,
-and pushes acknowledge accordingly. Tightening this into a transaction is a
-known follow-up (swap driver or use a proxy).
+Each push takes a row lock on the account before assigning sequence numbers.
+The log and bookmark rows commit in one PostgreSQL transaction per batch.
+A database failure rolls back the batch, so clients can retry it unchanged.
+Neon pushes use a request-scoped WebSocket connection for interactive
+transactions. Other Neon queries continue over HTTP. An exact retry of a
+pre-transaction UUID claim can restore a missing row when its parent is
+still valid. Retries leave existing rows and tombstones untouched.
 
-Idempotency is enforced by a unique index on `sync_operations.operation_id`
-with `ON CONFLICT DO NOTHING`; retries receive status `duplicate`.
+The server uses the authenticated device row's platform to scope bookmarks
+and operations by `(user_id, library)`. Pairing records the adapter once.
+Device names, OS and sync request fields cannot switch libraries. A paired
+device can invite either platform, so the split prevents accidental merging
+within an account. It provides no protection against a compromised account.
 
-## 5. Loop prevention
+Sequence numbers are global and can have gaps. Pull accepts zero or a
+sequence in the caller's library. Push reports that library's maximum.
+Each device has one immutable platform and owner, so its ID also scopes its
+stored cursor. Legacy devices retain their cursors but cannot sync bookmarks.
+The loopback dashboard defaults to the archived tree. Use
+`/bookmarks/tree?library=chromium` or `?library=firefox` for a live tree.
 
-The classic failure:
+Entity and operation UUIDs remain globally unique. A partial unique index
+reserves a new entity ID on the first CREATE or delete-before-create log
+entry, even if two libraries race before the canonical insert. Only the
+original operation in its own library receives a duplicate acknowledgement.
 
-```text
-remote op applied → browser fires event → listener enqueues new op → …∞
-```
+## 5. Initial merge and event handling
 
-Mechanism (`apps/extension/src/lib/loop-guard.ts`):
+A new installation persists its device credentials and a merging flag.
+It folds every pull page from cursor zero into an in-memory engine tree.
+Missing dependencies or a failed page stop the merge before browser writes.
+Only live nodes reach the browser, parent first. Each can claim one
+unmapped child with the same kind, title and URL under the resolved parent.
+The extension then traverses the full local tree once per physical root and
+queues creates for unmatched items, including nested folders. Mappings, queue
+and cursor are saved together. A restart before that save repeats matching.
 
-1. All remote application happens inside `applyRemotely()`, which raises an
-   in-memory guard for the entire awaited call stack. Bookmark events fired
-   during that window are recognized as sync-generated and dropped.
-2. Browser-local ids touched by remote application are remembered until the
-   next cycle starts (`wasAppliedBySync`), catching late-arriving events.
-3. Both checks are **identity-based**, not timing-based: correctness does not
-   depend on any timeout value.
+Sync cycles and bookmark handlers share a serial queue. Remote creates and
+removals leave mappings that make their events redundant. Updates and moves
+register expected events by local ID and changed values before the browser
+call. The next cycle clears leftover expectations. A device replays its own
+updates and moves in sequence to resolve intervening writes from other devices.
+Browser mutation and storage writes are separate operations, so a crash can
+still require reconciliation.
 
-Local operations additionally require their parent to be mapped before an
-operation is created; unmapped parents are skipped rather than guessed.
+## 6. Local state
 
-## 6. Local state (extension)
+Extension-local storage contains the API origin, user and device IDs,
+device bearer, root and entity mappings, tombstone IDs, cursor, pending local operations,
+rejected local operations, deferred remote operations, merge flag, status and retry time. Only local
+operations enter push. Alarms retry every minute subject to backoff.
 
-Stored in `browser.storage.local` under one key, so the service worker can be
-killed at any time:
+The extension saves each pull page and its cursor together before applying it.
+On a failed browser write it rebuilds the mirror and retries once. If that
+fails, the next cycle resumes at the failed operation before pulling more.
+Later edits cannot overtake that write.
 
-```text
-userId, userToken, deviceId, deviceToken   dev-auth credentials
-rootMapping                                canonical slot → browser root id
-idToBrowser / browserToId                  global ↔ local identity mapping
-lastCursor                                 pull watermark (server seq)
-pendingOps / deferredOps                   outgoing queues with retry caps
-status, lastSyncAt, lastError              popup display
-```
+The extension sets aside explicitly rejected uploads and reports their count.
+They remain in local storage for manual recovery and do not block other uploads
+or downloads. If a remote deletion covers a rejected change, the extension
+keeps the local subtree and removes its sync mappings. Back up that copy and
+recreate wanted items under a synced folder. Network failures leave the
+outgoing batch queued for retry.
 
-Recovery paths: alarms re-kick the sync every minute; listeners are registered
-at service-worker top level; queues persist across restarts.
+## 7. Authentication
 
-## 7. Authentication (development-grade, temporary)
-
-`POST /auth/dev/register {email}` returns a long-lived user token with **no
-verification**. Devices register with the user token and receive a per-device
-token; both are stored hashed server-side. Requests carry
-`Authorization: Bearer <deviceToken>` plus `x-user-id`/`x-device-id`, so a
-device token only works for its exact user/device pair.
-
-This exists purely to make the first milestone testable end-to-end. Set the
-Worker variable `DISABLE_DEV_AUTH=1` to turn the endpoint off before exposing
-the deployment publicly; the sync engine takes an opaque authenticated context
-and needs no changes when a real provider replaces this scheme.
+See [personal sync](personal-sync.md) for the operator workflow. The configured
+email selects one personal account. An operator bearer or a paired device authorizes
+creating a pending device. Its unique token hash is prefixed with `invite:`.
+One conditional SQL update checks the digest and database creation time and
+replaces it with a separate `paired:` digest. Concurrent redemptions compete
+for the same row. Expired pending rows are inert and remain until cleaned up.
+A paired bearer also requires the matching user and device headers.
+Legacy unprefixed hashes and user-bearer endpoints work only in isolated dev mode.
 
 ## 8. Hardening in place
 
@@ -159,7 +173,7 @@ and needs no changes when a real provider replaces this scheme.
   `/sync/*` (120/min). In-memory and per-isolate: abuse mitigation rather
   than a hard guarantee.
 * **Ownership enforcement** — every pushed operation is checked against a
-  cross-user lookup; operations referencing another account's entity IDs are
+  global ownership lookup. References outside the account or library are
   rejected (`entity-owned-by-other`) and never enter the log.
 * **Identity binding** — device tokens are bound to their exact
   `(userId, deviceId)` pair; mismatches are rejected before any state is read.
@@ -168,12 +182,28 @@ and needs no changes when a real provider replaces this scheme.
 
 ## 9. Known limitations / roadmap
 
-* No transactions between log append and canonical apply (see §4).
 * Pull replays full history from cursor 0 on first sync; fine for personal
   use, snapshot bootstrap is a future optimization.
 * No end-to-end encryption yet (roadmap item).
-* Dev auth is not production auth (see §7).
+* Simultaneous initial imports may create duplicates. Pair one installation at a time.
 * Bookmark separators (Firefox) are ignored rather than synchronized.
 * Rate limiter state resets on Worker eviction; move to durable storage if
   strict limits become necessary.
 
+
+## Manual tab snapshots
+
+The popup calls the same WXT tabs API on Chromium and Firefox. It stages
+one explicit capture in local storage keyed by origin, account and device
+until the upload is acknowledged or the user discards it. Bookmark alarms,
+startup and shutdown never capture or open tabs.
+
+Paired device authentication protects all four routes. Development tokens
+cannot access snapshots. The API rate limit is 60 requests per IP per minute
+per isolate. `POST /tabs` accepts only a bounded nonempty array under
+`tabs` and upserts by authenticated device ID with a database timestamp.
+The last successful write replaces the previous snapshot. `GET /tabs`
+lists metadata for the account's 100 most recent sources. `GET /tabs/:source`
+checks ownership through the devices table before returning URLs and titles.
+`DELETE /tabs` removes only the caller's snapshot. No bookmark operations
+or cursors are involved.

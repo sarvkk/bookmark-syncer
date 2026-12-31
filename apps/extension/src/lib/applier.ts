@@ -1,18 +1,14 @@
 import { browser } from "#imports";
 import {
   applyOperation,
+  getLiveChildren,
   type OperationEffect,
   type Tree,
   type TreeNode,
 } from "@syncer/sync";
 import { isRootId, newId, type CreatePayload, type SyncOperation } from "@syncer/shared";
-import { trackAppliedBrowserIds } from "./loop-guard";
-import {
-  updateState,
-  saveState,
-  MAX_DEFERRED_ATTEMPTS,
-  type SyncState,
-} from "./storage";
+import { expectEvent } from "./loop-guard";
+import type { SyncState } from "./storage";
 import { kindOf as classifyNode } from "./tree-mirror";
 
 class DependencyMissing extends Error {}
@@ -73,7 +69,6 @@ async function createEffect(
   const match = await findMatchingUnmappedChild(state, browserParentId, node);
   if (match) {
     // Adopt the identical local node instead of creating a duplicate.
-    trackAppliedBrowserIds([match.id]);
     state.idToBrowser[node.id] = match.id;
     state.browserToId[match.id] = node.id;
     return;
@@ -86,10 +81,11 @@ async function createEffect(
     ...(node.kind === "bookmark" && node.url ? { url: node.url } : {}),
     index,
   });
-  trackAppliedBrowserIds([created.id]);
   state.idToBrowser[node.id] = created.id;
   state.browserToId[created.id] = node.id;
-}async function updateEffect(
+}
+
+async function updateEffect(
   state: SyncState,
   effect: Extract<OperationEffect, { type: "update" }>,
   tree: Tree,
@@ -101,7 +97,11 @@ async function createEffect(
   if (effect.title !== undefined) changes.title = effect.title;
   if (effect.url !== undefined && node?.kind === "bookmark") changes.url = effect.url ?? "";
   if (Object.keys(changes).length === 0) return;
-  await browser.bookmarks.update(browserId, changes);
+  await expectEvent("change:" + browserId,
+    (event: typeof changes) =>
+      (changes.title === undefined || event.title === changes.title) &&
+      (changes.url === undefined || event.url === changes.url),
+    () => browser.bookmarks.update(browserId, changes));
 }
 
 async function moveEffect(
@@ -118,8 +118,11 @@ async function moveEffect(
   const sameParent = children.some((child) => child.id === browserId);
   const base = children.length - (sameParent ? 1 : 0);
   const index = Math.min(effect.position, base);
-  await browser.bookmarks.move(browserId, { parentId: browserParentId, index });
-  trackAppliedBrowserIds([browserId]);
+  if (children[index]?.id === browserId) return;
+  await expectEvent("move:" + browserId,
+    (event: { parentId: string; index: number }) =>
+      event.parentId === browserParentId && event.index === index,
+    () => browser.bookmarks.move(browserId, { parentId: browserParentId, index }));
 }
 
 async function deleteEffect(
@@ -131,35 +134,27 @@ async function deleteEffect(
     // Unknown locally (e.g. tombstone for an entity this device never saw).
     return;
   }
-  trackAppliedBrowserIds([browserId]);
 
   const removedGlobals: string[] = [effect.nodeId];
-  try {
-    const subtree = await browser.bookmarks.getSubTree(browserId);
-    const root = subtree[0] as unknown as BrowserNodeInfo | undefined;
-    if (root) {
-      const walk = (node: BrowserNodeInfo): void => {
-        const globalId = state.browserToId[node.id];
-        if (globalId && globalId !== effect.nodeId) removedGlobals.push(globalId);
-        for (const child of node.children ?? []) walk(child);
-      };
-      for (const child of root.children ?? []) walk(child);
-    }
-  } catch {
-    // Subtree unreadable; fall back to removing only the mapped root.
+  const [root] = await browser.bookmarks.getSubTree(browserId);
+  if (!root) throw new Error("Cannot verify deletion");
+  function check(node: BrowserNodeInfo): void {
+    const id = state.browserToId[node.id];
+    if (!id) throw new Error("Folder contains unsynced items");
+    removedGlobals.push(id);
+    for (const child of node.children ?? []) check(child);
   }
-
-  try {
-    await browser.bookmarks.removeTree(browserId);
-  } catch {
-    try {
-      await browser.bookmarks.remove(browserId);
-    } catch (error) {
-      console.debug("delete effect ignored:", String(error));
-    }
+  for (const child of root.children ?? []) check(child);
+  // A rejected offline addition may still live inside a remotely deleted
+  // folder. Keep the browser copy intact and detach it from the deleted IDs.
+  const protectedIds = new Set(state.rejectedOps.map(op => op.entityId));
+  if (!removedGlobals.some(id => protectedIds.has(id))) {
+    if (classifyNode(root) === "folder") await browser.bookmarks.removeTree(browserId);
+    else await browser.bookmarks.remove(browserId);
   }
 
   for (const globalId of removedGlobals) {
+    state.deletedIds[globalId] = true;
     const local = state.idToBrowser[globalId];
     if (local) {
       delete state.browserToId[local];
@@ -177,12 +172,17 @@ export async function applyRemoteOperation(
   tree: Tree,
   op: SyncOperation,
 ): Promise<"applied" | "noop" | "deferred"> {
+  // The browser mirror contains live nodes only. Keep tombstone IDs across
+  // pages and restarts so stale creates cannot resurrect a deleted entity.
+  if (state.deletedIds[op.entityId]) return "noop";
+  if ((op.type === "MOVE" || op.type === "CREATE") && state.deletedIds[op.payload.parentId]) return "noop";
   const result = applyOperation(tree, op);
 
   if (result.status === "deferred") {
     return "deferred";
   }
   if (result.status === "noop") {
+    if (op.type === "DELETE" && result.reason === "missing") state.deletedIds[op.entityId] = true;
     return "noop";
   }
 
@@ -212,6 +212,18 @@ export async function applyRemoteOperation(
   return "applied";
 }
 
+// Materialize only the final live tree. Historical moves, edits and deletes
+// must never target items that predate this installation.
+export async function mergeLiveTree(state: SyncState, tree: Tree): Promise<void> {
+  async function visit(parentId: string): Promise<void> {
+    for (const node of getLiveChildren(tree, parentId)) {
+      await createEffect(state, node);
+      if (node.kind === "folder") await visit(node.id);
+    }
+  }
+  for (const root of Object.keys(state.rootMapping)) await visit(root);
+}
+
 export interface AdoptionResult {
   adoptedCount: number;
 }
@@ -221,13 +233,12 @@ export interface AdoptionResult {
  * CREATE operations for them (parents first), so a fresh installation
  * uploads its pre-existing bookmarks instead of duplicating or deleting them.
  */
-export async function adoptExistingBookmarks(userId: string, deviceId: string): Promise<AdoptionResult> {
-  const state = await updateState(() => {});
+export async function adoptExistingBookmarks(state: SyncState, userId: string, deviceId: string): Promise<AdoptionResult> {
   const fullTree = (await browser.bookmarks.getTree()) as unknown as Array<
     BrowserNodeInfo & { children?: BrowserNodeInfo[] }
   >;
   const rootNode = fullTree[0];
-  if (!rootNode?.children) return { adoptedCount: 0 };
+  if (!rootNode?.children) throw new Error("Bookmark roots unavailable");
 
   const timestamp = Date.now();
   let adoptedCount = 0;
@@ -267,16 +278,14 @@ export async function adoptExistingBookmarks(userId: string, deviceId: string): 
     }
   }
 
+  const visited = new Set<string>();
   for (const [canonicalRoot, browserRootId] of Object.entries(state.rootMapping)) {
-    if (!browserRootId) continue;
-    const rootChildren = await browser.bookmarks.getChildren(browserRootId);
-    await visitChildren(rootChildren as unknown as BrowserNodeInfo[], canonicalRoot);
+    if (visited.has(browserRootId)) continue;
+    visited.add(browserRootId);
+    const root = rootNode.children.find((child) => child.id === browserRootId);
+    if (!root?.children) throw new Error("Missing bookmark root");
+    await visitChildren(root.children, canonicalRoot);
   }
 
-  await saveState(state);
   return { adoptedCount };
-}
-
-export function deferredLimitReached(attempts: number): boolean {
-  return attempts >= MAX_DEFERRED_ATTEMPTS;
 }
