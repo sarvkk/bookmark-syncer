@@ -1,19 +1,17 @@
-import {
-  MAX_OPERATIONS_PER_PUSH,
-  type SyncOperation,
-} from "@syncer/shared";
+import type { SyncOperation } from "@syncer/shared";
 import { buildMirrorTree, type MirrorBuildResult } from "./tree-mirror";
-import { pullOperations, pushOperations, devRegister, registerDevice, ApiError } from "./api-client";
-import { adoptExistingBookmarks, applyRemoteOperation, deferredLimitReached } from "./applier";
+import { pullOperations, pushOperations, pairDevice, ApiError } from "./api-client";
+import { mergeLiveTree, adoptExistingBookmarks, applyRemoteOperation, deferredLimitReached } from "./applier";
 import { getBrowserAdapter } from "../adapters";
-import { resetAppliedTracking } from "./loop-guard";
-import { loadState, resetSyncProgress, saveState, updateState, type SyncState } from "./storage";
-import type { Tree } from "@syncer/sync";
+import { serialize, resetAppliedTracking } from "./loop-guard";
+import { loadState, defaultState, DEFAULT_API_URL, connected, saveState, updateState, type SyncState } from "./storage";
+import { applyOperation, createEmptyTree, type Tree } from "@syncer/sync";
 
 const PULL_PAGE_LIMIT = 200;
 const PULL_PAGE_SAFETY = 25;
 
-let running = false;
+// Keep Neon HTTP subrequests bounded per Worker invocation.
+const PUSH_BATCH = 5;
 
 export interface CycleResult {
   ok: boolean;
@@ -23,40 +21,47 @@ export interface CycleResult {
 }
 
 export interface CycleOptions {
-  /** Pull and apply remote operations without pushing anything. */
-  skipPush?: boolean;
   /** Bypass the backoff cooloff (manual "Sync now", connect flow). */
   force?: boolean;
 }
 
 const BACKOFF_MS = 90_000;
 
-function isConfigured(state: SyncState): boolean {
-  return Boolean(state.userId && state.userToken && state.deviceId && state.deviceToken);
+async function initialMerge(state: SyncState): Promise<void> {
+  const tree = createEmptyTree();
+  let cursor = 0;
+  for (;;) {
+    const page = await pullOperations(state, cursor, PULL_PAGE_LIMIT);
+    for (const op of page.operations) {
+      if (op.userId !== state.userId || applyOperation(tree, op).status === "deferred") {
+        throw new Error("Incomplete remote history");
+      }
+    }
+    if (page.hasMore && page.cursor <= cursor) throw new Error("Invalid pull cursor");
+    cursor = page.cursor;
+    if (!page.hasMore) break;
+  }
+
+  // Commit mappings, cursor and outbound creates together. If interrupted,
+  // the next attempt matches any browser writes already made.
+  const draft = structuredClone(state);
+  for (const node of tree.values()) {
+    if (node.deleted) draft.deletedIds[node.id] = true;
+  }
+  draft.rootMapping = await getBrowserAdapter().resolveRoots();
+  if (Object.values(draft.rootMapping).some((id) => !id)) throw new Error("Missing bookmark root");
+  await mergeLiveTree(draft, tree);
+  await adoptExistingBookmarks(draft, draft.userId!, draft.deviceId!);
+  draft.lastCursor = cursor;
+  draft.merging = false;
+  await saveState(draft);
 }
 
-async function resolveRootMapping(): Promise<void> {
-  await updateState(async (current) => {
-    const needsResolve = Object.values(current.rootMapping).every((value) => !value);
-    if (!needsResolve) return;
-    const adapter = getBrowserAdapter();
-    current.rootMapping = await adapter.resolveRoots();
-  });
+export function runSyncCycle(options: CycleOptions = {}): Promise<CycleResult> {
+  return serialize(() => cycle(options));
 }
 
-/**
- * One full synchronization pass: push local pending operations, then pull and
- * apply remote operations incrementally. Safe to call concurrently; the
- * second caller exits immediately. All remote application goes through the
- * loop guard so browser events caused by this function are not re-enqueued.
- *
- * After server (5xx) or network failures, automatic cycles back off briefly
- * so an unreachable or unmigrated database does not become endless retry
- * spam. Manual syncs bypass the cooloff.
- */
-export async function runSyncCycle(options: CycleOptions = {}): Promise<CycleResult> {
-  if (running) return { ok: true, pushed: 0, pulled: 0 };
-
+async function cycle(options: CycleOptions): Promise<CycleResult> {
   const preflight = await loadState();
   if (
     !options.force &&
@@ -66,7 +71,6 @@ export async function runSyncCycle(options: CycleOptions = {}): Promise<CycleRes
     return { ok: false, error: "backing off", pushed: 0, pulled: 0 };
   }
 
-  running = true;
   resetAppliedTracking();
 
   let pushed = 0;
@@ -74,27 +78,17 @@ export async function runSyncCycle(options: CycleOptions = {}): Promise<CycleRes
 
   try {
     const initialState = await loadState();
-    if (!isConfigured(initialState)) {
+    if (!connected(initialState)) {
       return { ok: false, error: "not configured", pushed: 0, pulled: 0 };
     }
 
-    await resolveRootMapping();
     await updateState((current) => {
       current.status = "syncing";
       current.lastError = undefined;
     });
 
-    const auth = {
-      apiUrl: initialState.apiUrl,
-      userId: initialState.userId!,
-      userToken: initialState.userToken!,
-      deviceId: initialState.deviceId!,
-      deviceToken: initialState.deviceToken!,
-    };
-
-    if (!options.skipPush) {
-      pushed = await pushPending();
-    }
+    if (initialState.merging) await initialMerge(initialState);
+    pushed = await pushPending();
 
     const pullOutcome = await pullAndApply();
 
@@ -116,38 +110,31 @@ export async function runSyncCycle(options: CycleOptions = {}): Promise<CycleRes
       if (retryable) current.nextAttemptAt = Date.now() + BACKOFF_MS;
     });
     return { ok: false, error: message, pushed, pulled };
-  } finally {
-    running = false;
   }
 }
 
-/** Pushes pending + deferred operations in FIFO order; drops dead letters. */
+/** Only locally authored operations belong on push. */
 async function pushPending(): Promise<number> {
   let totalPushed = 0;
 
   while (true) {
     const state = await loadState();
-    const batch: SyncOperation[] = [];
-    for (const deferred of state.deferredOps) {
-      if (batch.length >= MAX_OPERATIONS_PER_PUSH) break;
-      batch.push(deferred.operation);
-    }
-    for (const op of state.pendingOps) {
-      if (batch.length >= MAX_OPERATIONS_PER_PUSH) break;
-      batch.push(op);
-    }
+    const batch = state.pendingOps.slice(0, PUSH_BATCH);
     if (batch.length === 0) break;
 
     const response = await pushOperations(
       {
         apiUrl: state.apiUrl,
         userId: state.userId!,
-        userToken: state.userToken!,
         deviceId: state.deviceId!,
         deviceToken: state.deviceToken!,
       },
       batch,
     );
+    const expected = new Set(batch.map(op => op.operationId));
+    if (response.results.some(result => !expected.delete(result.operationId)) || expected.size) {
+      throw new Error("Invalid upload acknowledgement");
+    }
     const acked = new Set<string>();
     const rejected = new Set<string>();
 
@@ -161,14 +148,9 @@ async function pushPending(): Promise<number> {
       }
     }
 
-    state.pendingOps = state.pendingOps.filter((op) => !acked.has(op.operationId) && !rejected.has(op.operationId));
-    state.deferredOps = state.deferredOps.filter((deferred) => {
-      const id = deferred.operation.operationId;
-      return !acked.has(id) && !rejected.has(id);
-    });
+    state.pendingOps = state.pendingOps.filter((op) => !acked.has(op.operationId));
     await saveState(state);
-
-    if (acked.size === 0) break;
+    if (rejected.size || !acked.size) throw new Error("Upload rejected. Pending changes retained.");
   }
 
   return totalPushed;
@@ -189,7 +171,6 @@ async function pullAndApply(): Promise<PullOutcome> {
       {
         apiUrl: cursorState.apiUrl,
         userId: cursorState.userId!,
-        userToken: cursorState.userToken!,
         deviceId: cursorState.deviceId!,
         deviceToken: cursorState.deviceToken!,
       },
@@ -198,22 +179,22 @@ async function pullAndApply(): Promise<PullOutcome> {
     );
 
     const state = await loadState();
+    if (!response.operations.length) break;
     const mirror = await buildMirrorTree(state);
 
     for (const op of response.operations) {
-      // Operations originating from this device were already applied locally
-      // before being pushed; replaying them would only cause churn.
-      if (op.deviceId === state.deviceId) continue;
+      // Replay our own writes in sequence too. A concurrent earlier remote
+      // UPDATE or MOVE may otherwise overwrite the later local winner.
+      if (op.deviceId === state.deviceId && op.type === "CREATE") continue;
+      if (op.deviceId === state.deviceId && !state.idToBrowser[op.entityId]) continue;
 
       try {
         const outcome = await applyRemoteOperation(state, mirror.tree, op);
         if (outcome === "deferred") {
           bufferDeferred(state, op);
         }
-      } catch (error) {
-        console.warn("failed to apply remote operation, buffering for retry:", String(error));
-        // The engine tree may be partially mutated; re-buffering is safe
-        // because every effect execution is idempotent.
+      } catch {
+        // Browser errors can contain private URLs. Retry without logging them.
         bufferDeferred(state, op);
       }
     }
@@ -252,20 +233,20 @@ async function retryDeferredOnce(): Promise<void> {
 
   const mirror: MirrorBuildResult = await buildMirrorTree(state);
   const tree: Tree = mirror.tree;
-  const remaining = [...state.deferredOps];
-  state.deferredOps = [];
-
-  for (const deferred of remaining) {
+  // Keep the original queue intact until the whole pass succeeds.
+  const retry = [];
+  for (const deferred of state.deferredOps) {
     const outcome = await applyRemoteOperation(state, tree, deferred.operation);
     if (outcome === "deferred") {
       deferred.attempts += 1;
       if (!deferredLimitReached(deferred.attempts)) {
-        state.deferredOps.push(deferred);
+        retry.push(deferred);
       } else {
         console.warn("dead-lettering deferred operation", deferred.operation.operationId);
       }
     }
   }
+  state.deferredOps = retry;
   await saveState(state);
 }
 
@@ -274,59 +255,31 @@ export interface ConnectResult {
   error?: string;
 }
 
-/**
- * Development authentication flow: exchange an email for tokens via the dev
- * endpoint, register this installation as a device, then perform the initial
- * synchronization.
- *
- * Order matters: remote operations are pulled and applied BEFORE existing
- * local bookmarks are adopted, so bookmarks that already exist under the
- * account are matched through identity mappings instead of duplicated.
- */
-export async function connectAccount(email: string): Promise<ConnectResult> {
-  try {
-    const adapter = getBrowserAdapter();
-    const platform = adapter.id;
-    const deviceName = `${platform}-${(navigator.platform || "device").toLowerCase()}`;
-
-    // Forget any previous account, device identity, cursor and mappings so a
-    // reconnect (or a server-side wipe) always starts from clean state.
-    await resetSyncProgress();
-    const current = await loadState();
-    void current;
-
-    const registration = await devRegister(current.apiUrl, email);
-
-    await updateState((c) => {
-      c.userId = registration.userId;
-      c.userToken = registration.userToken;
-    });
-
-    const credentials = await registerDevice(
-      { ...current, userId: registration.userId, userToken: registration.userToken },
-      deviceName,
-      platform,
-    );
-
-    await updateState((c) => {
-      c.deviceId = credentials.deviceId;
-      c.deviceToken = credentials.deviceToken;
-      c.deviceName = deviceName;
-      c.status = "idle";
-    });
-
-    await resolveRootMapping();
-
-    const initialPull = await runSyncCycle({ skipPush: true });
-    if (!initialPull.ok) {
-      console.warn("initial pull had errors:", initialPull.error);
+export function connectAccount(code: string, deviceName: string): Promise<ConnectResult> {
+  return serialize(async () => {
+    try {
+      const current = await loadState();
+      if (current.paired) throw new Error("Already paired. Use the original API build.");
+      if (current.apiUrl !== DEFAULT_API_URL && current.pendingOps.length) {
+        throw new Error("Pending changes belong to another API. Use the original build.");
+      }
+      const platform = getBrowserAdapter().id;
+      const credentials = await pairDevice(DEFAULT_API_URL, code, deviceName, platform);
+      if (current.userId && current.userId !== credentials.userId) {
+        throw new Error("Different account. Use a separate profile.");
+      }
+      // Preserve queued changes from a legacy installation of the same account.
+      const resume = current.userId && current.deviceId && current.apiUrl === DEFAULT_API_URL &&
+        current.pendingOps.length > 0;
+      const next = resume ? structuredClone(current) : defaultState();
+      delete next.userToken;
+      for (const op of next.pendingOps) op.deviceId = credentials.deviceId;
+      await saveState({
+        ...next, ...credentials, deviceName, paired: true, merging: !resume,
+      });
+      return await cycle({ force: true });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
-
-    await adoptExistingBookmarks(registration.userId, credentials.deviceId);
-
-    const finalCycle = await runSyncCycle({ force: true });
-    return finalCycle.ok ? { ok: true } : { ok: false, error: finalCycle.error };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+  });
 }

@@ -4,12 +4,11 @@ import postgres from "postgres";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import app from "../src/index";
-import type { AppEnv } from "../src/env";
 
 const DATABASE_URL = process.env.TEST_DATABASE_URL;
 
 let raw: ReturnType<typeof postgres>;
-const bindings = { DATABASE_URL: DATABASE_URL ?? "" };
+const bindings = { localDevelopment: true, DATABASE_URL: DATABASE_URL ?? "" };
 
 function fetchApp(path: string, init: RequestInit = {}): Promise<Response> {
   return app.fetch(new Request(`http://localhost:8787${path}`, init), bindings);
@@ -254,6 +253,108 @@ describe.skipIf(!DATABASE_URL)("api http e2e", () => {
       }),
     });
     expect(response.status).toBe(400);
+  });
+
+  test("only the operator or a paired device can issue single-use, expiring invitations", async () => {
+    const email = `personal-${crypto.randomUUID()}@example.org`;
+    const legacy = await registerUser(email);
+    const oldDevice = await registerDevice(legacy, "legacy");
+    const secret = crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
+    const production = { DATABASE_URL: DATABASE_URL!, PERSONAL_EMAIL: email, BOOTSTRAP_SECRET: secret };
+    function request(path: string, headers: Record<string, string>, body = {}) {
+      return app.fetch(new Request("https://sync.example.org" + path, {
+        method: path.startsWith("/sync/pull") ? "GET" : "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "pair-test", ...headers },
+        body: path.startsWith("/sync/pull") ? undefined : JSON.stringify(body),
+      }), production);
+    }
+    const pair = (code: string) => request("/auth/pair", {}, { code, name: "test", platform: "firefox" });
+    const bootstrap = () => request("/auth/bootstrap", { authorization: "Bearer " + secret });
+    expect((await request("/auth/bootstrap", { authorization: "Bearer wrong" })).status).toBe(401);
+    expect((await request("/sync/pull", deviceHeaders(legacy, oldDevice))).status).toBe(401);
+    const first = await bootstrap();
+    expect(first.status).toBe(201);
+    expect(first.headers.get("cache-control")).toBe("no-store");
+    const { code } = await first.json() as { code: string };
+    const attempts = await Promise.all([pair(code), pair(code)]);
+    expect(attempts.map(r => r.status).sort()).toEqual([201, 401]);
+    const a = await attempts.find(r => r.ok)!.json() as Device & { userId: string };
+    expect(a.userId).toBe(legacy.userId);
+    expect(a).not.toHaveProperty("userToken");
+    const trusted = deviceHeaders(legacy, a);
+    expect((await request("/auth/invite", { ...trusted, "x-user-id": crypto.randomUUID() })).status).toBe(401);
+    const invitation = await request("/auth/invite", trusted);
+    expect(invitation.status).toBe(201);
+    const next = await invitation.json() as { code: string };
+    const b = await (await pair(next.code)).json() as Device & { userId: string };
+    expect(b.userId).toBe(a.userId);
+    expect(b.deviceId).not.toBe(a.deviceId);
+    expect((await request("/sync/pull", trusted)).status).toBe(200);
+    expect((await request("/sync/pull", deviceHeaders(legacy, b))).status).toBe(200);
+    expect((await request("/sync/pull", { ...trusted, "x-device-id": b.deviceId })).status).toBe(401);
+    const expired = await (await bootstrap()).json() as { code: string };
+    await raw`UPDATE devices SET created_at = now() - interval '6 minutes'
+      WHERE user_id = ${a.userId} AND token_hash LIKE 'invite:%'`;
+    expect((await pair(expired.code)).status).toBe(401);
+    const stored = await raw`SELECT token_hash FROM devices WHERE user_id = ${a.userId}`;
+    for (const value of [secret, expired.code, code, next.code, a.deviceToken, b.deviceToken]) {
+      expect(JSON.stringify(stored)).not.toContain(value);
+    }
+    expect((await fetchApp("/auth/dev/register", {
+      method: "POST", body: JSON.stringify({ email }),
+    })).status).toBe(409);
+    expect((await fetchApp("/devices", { headers: { authorization: "Bearer " + legacy.userToken } })).status).toBe(200);
+  });
+
+  test("snapshots persist across paired clients and are isolated by user and source", async () => {
+    const secret = "a".repeat(64);
+    const email = crypto.randomUUID() + "@example.org";
+    async function pair(owner: string, name: string, platform: string) {
+      const env = { DATABASE_URL: DATABASE_URL!, PERSONAL_EMAIL: owner, BOOTSTRAP_SECRET: secret };
+      const headers = { "cf-connecting-ip": "snapshot-pair", authorization: "Bearer " + secret };
+      const invitation = await app.request("/auth/bootstrap", { method: "POST", headers }, env);
+      const { code } = await invitation.json() as { code: string };
+      const response = await app.request("/auth/pair", {
+        method: "POST", headers: { "cf-connecting-ip": "snapshot-pair" },
+        body: JSON.stringify({ code, name, platform }),
+      }, env);
+      expect(response.status).toBe(201);
+      const device = await response.json() as Device & Session;
+      return deviceHeaders(device, device);
+    }
+    const a = await pair(email, "Helium on Ubuntu", "chromium");
+    const b = await pair(email, "Zen on CachyOS", "firefox");
+    const other = await pair("other-" + email, "Elsewhere", "firefox");
+    const source = a["x-device-id"]!;
+    const call = (headers: Record<string, string>, method = "GET", body?: unknown, path = "") =>
+      app.request("/tabs" + path, { method, headers, body: JSON.stringify(body) }, { DATABASE_URL: DATABASE_URL! });
+    const read = (headers: Record<string, string>) => call(headers, "GET", undefined, "/" + source);
+    const tab = { url: "https://example.org/test", title: "Test" };
+    const saved = await call(a, "POST", { tabs: [tab] });
+    expect(saved.status).toBe(200);
+    const receipt = await saved.json() as { savedAt: number; deviceId: string };
+    expect(receipt.deviceId).toBe(source);
+    expect(receipt.savedAt).toBeGreaterThan(0);
+    for (const body of [
+      { tabs: [] }, { tabs: Array(201).fill(tab) }, { tabs: [tab], deviceId: source },
+      { tabs: [tab], savedAt: 1 }, { tabs: [{ ...tab, incognito: true }] },
+      ...["file:///tmp/x", "javascript:x", "https://user:pass@example.org"].map(url => ({ tabs: [{ ...tab, url }] })),
+    ]) expect((await call(a, "POST", body)).status).toBe(400);
+    expect((await call(a, "POST", { tabs: ["x".repeat(262145)] })).status).toBe(413);
+    expect((await call({ ...b, "x-device-id": source }, "DELETE")).status).toBe(401);
+    expect((await read({ ...b, "x-user-id": other["x-user-id"]! })).status).toBe(401);
+    expect((await call(other)).status).toBe(200);
+    expect(await (await call(other)).json()).toEqual([]);
+    expect((await read(other)).status).toBe(404);
+    expect((await call(b, "DELETE")).status).toBe(200);
+    expect(await (await call(b)).json()).toEqual([{ ...receipt, name: "Helium on Ubuntu", count: 1 }]);
+    const snapshot = await read(b);
+    expect(snapshot.headers.get("cache-control")).toBe("no-store");
+    expect(await snapshot.json()).toEqual({ ...receipt, tabs: [tab] });
+    expect((await call(a, "POST", { tabs: [tab, tab] })).status).toBe(200);
+    expect(await (await call(b)).json()).toMatchObject([{ count: 2 }]);
+    expect((await call(a, "DELETE")).status).toBe(200);
+    expect((await read(b)).status).toBe(404);
   });
 
   test("operations log is strictly ordered per user", async () => {

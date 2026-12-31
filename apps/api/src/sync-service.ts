@@ -143,6 +143,8 @@ async function buildState(
   if (op.type === "DELETE") {
     if (entity && !entity.deletedAt) {
       await loadSubtree(db, userId, op.entityId, state);
+      const parent = entity.rootId ?? entity.parentId;
+      if (parent) await loadLiveChildrenOf(db, userId, parent, state);
     }
     return state;
   }

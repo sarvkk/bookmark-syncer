@@ -75,6 +75,7 @@ export async function buildMirrorTree(state: SyncState): Promise<MirrorBuildResu
   for (const [canonicalRoot, browserRootId] of Object.entries(state.rootMapping)) {
     const browserRoot = browserRootId ? rootByBrowserId.get(browserRootId) : undefined;
     if (!browserRoot?.children) continue;
+    rootByBrowserId.delete(browserRootId);
     visitChildren(browserRoot.children, canonicalRoot);
   }
 

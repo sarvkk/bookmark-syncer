@@ -68,9 +68,8 @@ syncRoutes.get("/sync/pull", async (c) => {
       timestamp: Number(row.clientTimestamp),
     };
     const validated = SyncOperationSchema.safeParse(candidate);
-    if (validated.success) {
-      operations.push(validated.data);
-    }
+    if (!validated.success) return c.json({ error: "invalid stored operation" }, 500);
+    operations.push(validated.data);
   }
 
   const nextCursor = page.length > 0 ? Number(page[page.length - 1]!.seq) : cursor;

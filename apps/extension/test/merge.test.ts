@@ -1,0 +1,208 @@
+import { expect, mock, test } from "bun:test";
+import type { SyncOperation } from "@syncer/shared";
+
+interface Node {
+  id: string;
+  title: string;
+  url?: string;
+  children?: Node[];
+  folderType?: string;
+  type?: string;
+}
+
+const folder = (id: string, children: Node[], title = id): Node => ({ id, title, children });
+const link = (id: string, title: string): Node => ({ id, title, url: "https://example.org/" + title });
+let tree: Node;
+function find(id: string, node = tree): Node | undefined {
+  if (id === node.id) return node;
+  for (const child of node.children ?? []) {
+    const found = find(id, child);
+    if (found) return found;
+  }
+}
+
+function event() {
+  let emit = (_id: string, _details: unknown) => {};
+  return {
+    addListener(listener: typeof emit) { emit = listener; },
+    fire(id: string, details: unknown) { emit(id, details); },
+  };
+}
+let failUpdates = false;
+const bookmarks = {
+  onCreated: event(), onRemoved: event(), onMoved: event(), onChanged: event(),
+  getTree: async () => [structuredClone(tree)],
+  getChildren: async (id: string) => find(id)!.children!.map(({ children, ...node }) => node),
+  getSubTree: async (id: string) => [find(id)],
+  async create(input: { parentId: string; index: number; title: string; url?: string }) {
+    const node = { ...input, id: crypto.randomUUID(), children: input.url ? undefined : [] };
+    find(input.parentId)!.children!.splice(input.index, 0, node);
+    bookmarks.onCreated.fire(node.id, node);
+    return node;
+  },
+  async update(id: string, changes: { title: string }) {
+    if (failUpdates) throw new Error("mock browser unavailable");
+    Object.assign(find(id)!, changes);
+    bookmarks.onChanged.fire(id, changes);
+  },
+  async move(id: string, destination: { parentId: string; index: number }) {
+    const node = find(id)!;
+    const source = tree.children!.find(n => n.children?.includes(node))!;
+    source.children!.splice(source.children!.indexOf(node), 1);
+    find(destination.parentId)!.children!.splice(destination.index, 0, node);
+    bookmarks.onMoved.fire(id, destination);
+  },
+  async remove(id: string) {
+    const node = find(id)!;
+    const parent = tree.children!.find(n => n.children?.includes(node))!;
+    parent.children!.splice(parent.children!.indexOf(node), 1);
+    bookmarks.onRemoved.fire(id, { node });
+  },
+};
+const local = { get: async () => ({}), set: async () => {} };
+mock.module("#imports", () => ({ browser: { bookmarks, storage: { local } } }));
+const userId = crypto.randomUUID();
+const log: SyncOperation[] = [];
+let offline = false;
+let firefox = false;
+const { chromiumAdapter } = await import("../src/adapters/chromium");
+const { firefoxAdapter } = await import("../src/adapters/firefox");
+mock.module("../src/adapters", () => ({ getBrowserAdapter: () => firefox ? firefoxAdapter : chromiumAdapter }));
+mock.module("../src/lib/api-client", () => ({
+  ApiError: Error,
+  pairDevice: async () => ({ userId, deviceId: crypto.randomUUID(), deviceToken: crypto.randomUUID() }),
+  pullOperations: async (_auth: unknown, cursor: number) => {
+    if (offline) throw new Error("offline");
+    const operations = log.slice(cursor, cursor + 2);
+    return { operations, cursor: cursor + operations.length, hasMore: cursor + operations.length < log.length };
+  },
+  pushOperations: async (_auth: unknown, ops: SyncOperation[]) => {
+    if (offline) throw new Error("offline");
+    log.push(...ops);
+    return { results: ops.map(({ operationId }) => ({ operationId, status: "applied" })) };
+  },
+}));
+const { connectAccount, runSyncCycle } = await import("../src/lib/sync-loop");
+const { loadState, resetState } = await import("../src/lib/storage");
+const { registerBookmarkListeners } = await import("../src/lib/listeners");
+const { serialize } = await import("../src/lib/loop-guard");
+const drain = () => serialize(async () => {});
+registerBookmarkListeners();
+
+test("Chromium to Firefox merges live nested items once, resumes offline, and suppresses echoes", async () => {
+  tree = folder("0", [
+    { ...folder("1", [folder("work", [link("a", "common"), link("b", "ubuntu")]), link("x", "old")]), folderType: "bookmarks-bar" },
+    { ...folder("2", []), folderType: "other" },
+  ]);
+  expect((await connectAccount("first", "Helium on Ubuntu")).ok).toBe(true);
+  expect(log).toHaveLength(4);
+  const first = await loadState();
+  expect(first.deviceName).toBe("Helium on Ubuntu");
+  await bookmarks.remove("x");
+  await bookmarks.update("b", { title: "renamed" });
+  await runSyncCycle();
+  expect(log.map(op => op.type)).toEqual(["CREATE", "CREATE", "CREATE", "CREATE", "DELETE", "UPDATE"]);
+
+  await resetState();
+  firefox = true;
+  const work = folder("ff", [link("c", "common"), link("d", "cachy")], "work");
+  tree = folder("root", [
+    folder("toolbar_____", [work, link("y", "old"), { id: "sep", title: "", type: "separator" }]),
+    folder("menu________", []), folder("unfiled_____", []),
+  ]);
+  offline = true;
+  expect((await connectAccount("second", "Zen on CachyOS")).ok).toBe(false);
+  expect((await loadState()).deviceName).toBe("Zen on CachyOS");
+  expect(work.children).toHaveLength(2);
+  expect(log).toHaveLength(6);
+  offline = false;
+  expect((await runSyncCycle({ force: true })).ok).toBe(true);
+  await drain();
+  const second = await loadState();
+  expect(second.deviceId).not.toBe(first.deviceId);
+  expect(second.browserToId.c).toBe(first.browserToId.a);
+  expect(work.children!.map(n => n.title).sort()).toEqual(["cachy", "common", "renamed"]);
+  expect(find("y")?.title).toBe("old");
+  expect(log.slice(6).map(op => op.type)).toEqual(["CREATE", "CREATE"]);
+  expect(second.pendingOps).toHaveLength(0);
+  expect((await connectAccount("again", "Helium on Ubuntu")).ok).toBe(false);
+  await runSyncCycle();
+  expect(log).toHaveLength(8);
+
+  const entityId = second.browserToId.c!;
+  log.push({ userId, deviceId: first.deviceId!, entityId, operationId: crypto.randomUUID(),
+    timestamp: Date.now(), type: "UPDATE", payload: { title: "remote" } });
+  await runSyncCycle();
+  await drain();
+  expect(find("c")?.title).toBe("remote");
+  expect(second.pendingOps).toHaveLength(0);
+  await bookmarks.update("c", { title: "local" });
+  await drain();
+  expect(second.pendingOps).toHaveLength(1);
+  await runSyncCycle();
+  expect(find("c")?.title).toBe("local");
+
+  // A fresh installation over the same populated profile matches the final
+  // values (including edits) without replaying historical removals.
+  await resetState();
+  expect((await connectAccount("reinstall", "Helium on Ubuntu")).ok).toBe(true);
+  await drain();
+  expect(log).toHaveLength(10);
+  expect(work.children).toHaveLength(3);
+  expect(find("y")).toBeDefined();
+  expect((await loadState()).pendingOps).toHaveLength(0);
+});
+
+test("remote retries stay local, offline edits win by sequence and tombstones survive pages", async () => {
+  await resetState();
+  log.length = 0;
+  firefox = false;
+  tree = folder("0", [
+    { ...folder("1", [link("a", "test")]), folderType: "bookmarks-bar" },
+    { ...folder("2", []), folderType: "other" },
+  ]);
+  expect((await connectAccount("new", "Helium on Ubuntu")).ok).toBe(true);
+  const state = await loadState();
+  const entityId = state.browserToId.a!;
+  const remote = { userId, deviceId: crypto.randomUUID(), entityId, timestamp: Date.now() };
+  log.push({ ...remote, operationId: crypto.randomUUID(), type: "UPDATE", payload: { title: "retry" } });
+  failUpdates = true;
+  expect((await runSyncCycle()).ok).toBe(false);
+  expect(state.deferredOps).toHaveLength(1);
+  failUpdates = false;
+  await runSyncCycle();
+  expect(state.deferredOps).toHaveLength(0);
+  expect(find("a")?.title).toBe("retry");
+  expect(log).toHaveLength(2);
+
+  offline = true;
+  await bookmarks.update("a", { title: "offline" });
+  expect((await runSyncCycle()).ok).toBe(false);
+  expect(state.pendingOps).toHaveLength(1);
+  log.push({ ...remote, operationId: crypto.randomUUID(), type: "UPDATE", payload: { title: "other" } });
+  offline = false;
+  await runSyncCycle({ force: true });
+  await drain();
+  expect(find("a")?.title).toBe("offline");
+  expect(state.pendingOps).toHaveLength(0);
+  expect(log).toHaveLength(4);
+
+  log.push({ ...remote, operationId: crypto.randomUUID(), type: "MOVE",
+    payload: { parentId: "other", position: 0 } });
+  await runSyncCycle();
+  await drain();
+  expect(find("2")?.children?.[0]?.id).toBe("a");
+  expect(state.pendingOps).toHaveLength(0);
+
+  log.push({ ...remote, operationId: crypto.randomUUID(), type: "DELETE", payload: {} });
+  await runSyncCycle();
+  await drain();
+  expect(find("a")).toBeUndefined();
+  log.push({ ...remote, operationId: crypto.randomUUID(), type: "CREATE",
+    payload: { kind: "bookmark", title: "stale", url: "https://example.org/", parentId: "toolbar", position: 0 } });
+  await runSyncCycle();
+  await drain();
+  expect(find("1")?.children).toHaveLength(0);
+  expect(state.pendingOps).toHaveLength(0);
+  expect(log).toHaveLength(7);
+});

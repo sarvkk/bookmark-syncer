@@ -6,13 +6,16 @@ export type SyncStatus = "unauthenticated" | "idle" | "syncing" | "error";
 export interface SyncState {
   apiUrl: string;
   userId?: string;
-  userToken?: string;
+  userToken?: string; // Legacy state only.
+  paired?: boolean;
+  merging?: boolean;
   deviceId?: string;
   deviceToken?: string;
   deviceName: string;
   rootMapping: Record<string, string>;
   lastCursor: number;
   pendingOps: SyncOperation[];
+  deletedIds: Record<string, true>;
   deferredOps: DeferredOperation[];
   idToBrowser: Record<string, string>;
   browserToId: Record<string, string>;
@@ -29,7 +32,8 @@ export interface DeferredOperation {
 }
 
 export const MAX_DEFERRED_ATTEMPTS = 30;
-export const DEFAULT_API_URL = "http://localhost:8787";
+declare const __SYNC_API_URL__: string;
+export const DEFAULT_API_URL = typeof __SYNC_API_URL__ === "undefined" ? "http://localhost:8787" : __SYNC_API_URL__;
 
 const STATE_KEY = "syncState";
 
@@ -40,6 +44,7 @@ export function defaultState(): SyncState {
     rootMapping: {},
     lastCursor: 0,
     pendingOps: [],
+    deletedIds: {},
     deferredOps: [],
     idToBrowser: {},
     browserToId: {},
@@ -57,8 +62,8 @@ export async function loadState(): Promise<SyncState> {
 }
 
 export async function saveState(state: SyncState): Promise<void> {
-  cache = state;
   await browser.storage.local.set({ [STATE_KEY]: state });
+  cache = state;
 }
 
 export async function updateState(
@@ -76,17 +81,7 @@ export async function resetState(): Promise<void> {
   await browser.storage.local.set({ [STATE_KEY]: cache });
 }
 
-/**
- * Clears identity, queues, cursors and mappings while keeping user
- * preferences (apiUrl). Used when (re)connecting so stale credentials,
- * dead entity mappings or an advanced cursor from a wiped database can
- * never poison a fresh account.
- */
-export async function resetSyncProgress(): Promise<SyncState> {
-  const state = await loadState();
-  const fresh = defaultState();
-  fresh.apiUrl = state.apiUrl;
-  cache = fresh;
-  await browser.storage.local.set({ [STATE_KEY]: fresh });
-  return fresh;
+export function connected(state: SyncState): boolean {
+  return Boolean(state.paired && state.apiUrl === DEFAULT_API_URL &&
+    state.userId && state.deviceId && state.deviceToken);
 }

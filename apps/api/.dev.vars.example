@@ -1,5 +1,7 @@
-# Local development secrets for the API. NEVER commit real values.
-DATABASE_URL=postgres://user:password@ep-example.eu-central-1.aws.neon.tech/bookmark_sync?sslmode=require
-
-# Set to 1 to disable POST /auth/dev/register (do this before exposing publicly)
-# DISABLE_DEV_AUTH=1
+# Server only. Copy to ignored .dev.vars with mode 600. No quotes.
+DATABASE_URL=
+PERSONAL_EMAIL=
+# Generate 32 random bytes as 64 lowercase hex characters. Remove after pairing.
+BOOTSTRAP_SECRET=
+# Isolated legacy API tests only. Remove PERSONAL_EMAIL and BOOTSTRAP_SECRET first.
+# ENABLE_DEV_AUTH=1

@@ -1,53 +1,45 @@
-/**
- * Loop prevention.
- *
- * Remote operations are applied through `applyRemotely`, which raises an
- * in-memory guard for the whole awaited call stack. Bookmark events that fire
- * while the guard is up are sync-generated, not user changes, and are
- * ignored by the local-change listeners.
- *
- * Belt-and-braces: browser-local node ids touched by remote application are
- * remembered until the next sync cycle starts, so late-arriving events (e.g.
- * a change event delivered after the create promise resolved) are still
- * recognized. This is identity-based checking, not timing-based suppression:
- * correctness does not depend on any delay value.
- */
+// Browser events can arrive either side of the WebExtension promise. Serialize
+// them behind the current cycle so creates/removes see committed mappings.
+let tail = Promise.resolve();
 
-let applyingRemote = false;
-let appliedBrowserIds = new Set<string>();
-
-export function isApplyingRemotely(): boolean {
-  return applyingRemote;
+export function serialize<T>(task: () => Promise<T>): Promise<T> {
+  const result = tail.then(task);
+  tail = result.then(() => {}, () => {});
+  return result;
 }
 
-export function wasAppliedBySync(browserId: string): boolean {
-  return appliedBrowserIds.has(browserId);
-}
+// Updates and moves retain their mapping. Consume only the matching event,
+// never every user edit to a recently synchronized node.
+const expected = new Map<string, ((value: unknown) => boolean)[]>();
 
-export async function applyRemotely<T>(fn: () => Promise<T>): Promise<T> {
-  const previous = applyingRemote;
-  applyingRemote = true;
+export async function expectEvent<T>(
+  key: string,
+  matches: (value: T) => boolean,
+  write: () => Promise<unknown>,
+): Promise<void> {
+  const list = expected.get(key) ?? [];
+  const check = (value: unknown) => matches(value as T);
+  list.push(check);
+  expected.set(key, list);
   try {
-    return await fn();
-  } finally {
-    if (!previous) {
-      // Release on the next microtasks so synchronous event dispatch during
-      // the final API call is still covered.
-      queueMicrotask(() => {
-        queueMicrotask(() => {
-          applyingRemote = false;
-        });
-      });
-    }
+    await write();
+  } catch (error) {
+    const index = list.indexOf(check);
+    if (index >= 0) list.splice(index, 1);
+    throw error;
   }
 }
 
-export function trackAppliedBrowserIds(ids: string[]): void {
-  for (const id of ids) {
-    if (id) appliedBrowserIds.add(id);
-  }
+export function consumeEvent(key: string, value: unknown): boolean {
+  const list = expected.get(key);
+  if (!list) return false;
+  const index = list.findIndex((matches) => matches(value));
+  if (index < 0) return false;
+  list.splice(index, 1);
+  if (!list.length) expected.delete(key);
+  return true;
 }
 
 export function resetAppliedTracking(): void {
-  appliedBrowserIds = new Set();
+  expected.clear();
 }

@@ -21,14 +21,17 @@ export const chromiumAdapter: BrowserAdapter = {
       if (child.folderType === "bookmarks-bar") roots.toolbar = child.id;
       else if (child.folderType === "other") roots.other = child.id;
     }
+    // Older versions omit folderType. Never guess from array order, which
+    // can include managed or mobile roots.
+    const legacy = children.filter((child) => !child.folderType);
     if (!roots.toolbar) {
       const fallback =
-        children.find((c) => /bookmarks bar/i.test(c.title ?? "")) ?? children[0];
+        legacy.find((c) => c.id === "1" || /^bookmarks bar$/i.test(c.title ?? ""));
       if (fallback) roots.toolbar = fallback.id;
     }
     if (!roots.other) {
       const fallback =
-        children.find((c) => /other/i.test(c.title ?? "")) ?? children[1];
+        legacy.find((c) => c.id === "2" || /^other bookmarks$/i.test(c.title ?? ""));
       if (fallback) roots.other = fallback.id;
     }
     // Chromium has no menu-bar folder; sync "menu" content into the toolbar.

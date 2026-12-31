@@ -130,7 +130,7 @@ function applyMove(tree: Tree, op: Extract<SyncOperation, { type: "MOVE" }>): Ap
   if (target.deleted) {
     return { status: "noop", reason: "parent-deleted", effects: [], tree };
   }
-  if (node.kind === "folder" && isDescendant(tree, node.id, target.id)) {
+  if (node.id === target.id || (node.kind === "folder" && isDescendant(tree, node.id, target.id))) {
     return { status: "noop", reason: "cycle", effects: [], tree };
   }
 
@@ -197,11 +197,10 @@ function shiftSiblingsAt(tree: Tree, parentId: string, nodeId: string): void {
   const node = tree.get(nodeId)!;
   const siblings = getLiveChildren(tree, parentId).filter((c) => c.id !== nodeId);
   node.position = clampPosition(node.position, siblings.length);
-  for (const sibling of siblings) {
-    if (sibling.position >= node.position) {
-      sibling.position += 1;
-    }
-  }
+  siblings.splice(node.position, 0, node);
+  siblings.forEach((sibling, index) => {
+    sibling.position = index;
+  });
 }
 
 function compactSiblingPositions(tree: Tree, parentId: string | null): void {

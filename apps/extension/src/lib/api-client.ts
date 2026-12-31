@@ -1,8 +1,11 @@
 import {
+  TabReceiptSchema, TabSourcesSchema, TabSnapshotSchema, type TabUpload,
   authHeaders,
-  type DevRegisterResponse,
-  type DeviceCredentials,
-  type DeviceInfo,
+  InvitationSchema,
+  PairCodeSchema,
+  PairResponseSchema,
+  PullResponseSchema,
+  PushResponseSchema,
   type PullResponse,
   type PushResponse,
   type SyncOperation,
@@ -11,7 +14,6 @@ import {
 export interface ApiAuth {
   apiUrl: string;
   userId?: string;
-  userToken?: string;
   deviceId?: string;
   deviceToken?: string;
 }
@@ -25,77 +27,94 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(
+async function request(
   url: string,
-  init: RequestInit & { auth?: ApiAuth; deviceScoped?: boolean },
-): Promise<T> {
-  const { auth, deviceScoped, ...rest } = init;
+  init: RequestInit & { auth?: ApiAuth },
+): Promise<unknown> {
+  const { auth, ...rest } = init;
   const headers = new Headers(rest.headers);
   headers.set("content-type", "application/json");
   if (auth) {
-    for (const [key, value] of Object.entries(authHeaders(auth.userId, deviceScoped ? auth.deviceId : undefined, deviceScoped ? auth.deviceToken : auth.userToken))) {
+    for (const [key, value] of Object.entries(authHeaders(auth.userId, auth.deviceId, auth.deviceToken))) {
       if (value) headers.set(key, value);
     }
   }
 
   let response: Response;
   try {
-    response = await fetch(url, { ...rest, headers });
+    response = await fetch(url, { ...rest, headers, redirect: "error", credentials: "omit" });
   } catch (error) {
     throw new ApiError(0, `network error: ${String(error)}`);
   }
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new ApiError(response.status, `HTTP ${response.status}: ${body.slice(0, 200)}`);
+    throw new ApiError(response.status, `HTTP ${response.status}`);
   }
-  if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
-}
-
-function requireUserAuth(auth: ApiAuth): asserts auth is ApiAuth & { userId: string; userToken: string } {
-  if (!auth.userId || !auth.userToken) throw new ApiError(0, "not authenticated");
+  return response.json();
 }
 
 function requireDeviceAuth(auth: ApiAuth): asserts auth is ApiAuth & { userId: string; deviceId: string; deviceToken: string } {
   if (!auth.userId || !auth.deviceId || !auth.deviceToken) throw new ApiError(0, "device not registered");
 }
 
-export async function devRegister(apiUrl: string, email: string): Promise<DevRegisterResponse> {
-  return request<DevRegisterResponse>(`${apiUrl}/auth/dev/register`, {
-    method: "POST",
-    body: JSON.stringify({ email }),
-  });
+export async function pairDevice(apiUrl: string, code: string, name: string, platform: string) {
+  if (!PairCodeSchema.safeParse(code).success) throw new Error("Invalid pairing code");
+  return PairResponseSchema.parse(await request(`${apiUrl}/auth/pair`, {
+    method: "POST", body: JSON.stringify({ code, name, platform }),
+  }));
 }
 
-export async function registerDevice(auth: ApiAuth, name: string, platform: string): Promise<DeviceCredentials> {
-  requireUserAuth(auth);
-  return request<DeviceCredentials>(`${auth.apiUrl}/devices`, {
-    method: "POST",
-    auth,
-    body: JSON.stringify({ name, platform }),
-  });
-}
-
-export async function listDevices(auth: ApiAuth): Promise<DeviceInfo[]> {
-  requireUserAuth(auth);
-  return request<DeviceInfo[]>(`${auth.apiUrl}/devices`, { method: "GET", auth });
+export async function inviteDevice(auth: ApiAuth) {
+  requireDeviceAuth(auth);
+  return InvitationSchema.parse(await request(`${auth.apiUrl}/auth/invite`, {
+    method: "POST", auth,
+  }));
 }
 
 export async function pushOperations(auth: ApiAuth, operations: SyncOperation[]): Promise<PushResponse> {
   requireDeviceAuth(auth);
-  return request<PushResponse>(`${auth.apiUrl}/sync/push`, {
+  return PushResponseSchema.parse(await request(`${auth.apiUrl}/sync/push`, {
     method: "POST",
     auth,
-    deviceScoped: true,
     body: JSON.stringify({ operations }),
-  });
+  }));
 }
 
 export async function pullOperations(auth: ApiAuth, cursor: number, limit: number): Promise<PullResponse> {
   requireDeviceAuth(auth);
-  return request<PullResponse>(`${auth.apiUrl}/sync/pull?cursor=${cursor}&limit=${limit}`, {
+  const page = PullResponseSchema.parse(await request(`${auth.apiUrl}/sync/pull?cursor=${cursor}&limit=${limit}`, {
     method: "GET",
     auth,
-    deviceScoped: true,
+  }));
+  if (page.operations.some(op => op.userId !== auth.userId) ||
+      (page.operations.length || page.hasMore ? page.cursor <= cursor : page.cursor !== cursor)) {
+    throw new Error("Invalid sync page");
+  }
+  return page;
+}
+
+function tabRequest(auth: ApiAuth, method: string, path = "", upload?: TabUpload) {
+  requireDeviceAuth(auth);
+  return request(auth.apiUrl + "/tabs" + path, {
+    method, auth, body: upload && JSON.stringify(upload), signal: AbortSignal.timeout(15000),
   });
+}
+
+export async function uploadTabs(auth: ApiAuth, upload: TabUpload) {
+  const receipt = TabReceiptSchema.parse(await tabRequest(auth, "POST", "", upload));
+  if (receipt.deviceId !== auth.deviceId) throw new Error("Wrong device");
+  return receipt.savedAt;
+}
+
+export async function listSources(auth: ApiAuth) {
+  return TabSourcesSchema.parse(await tabRequest(auth, "GET"));
+}
+
+export async function readSnapshot(auth: ApiAuth, source: string) {
+  const data = TabSnapshotSchema.parse(await tabRequest(auth, "GET", "/" + source));
+  if (data.deviceId !== source) throw new Error("Wrong source");
+  return data;
+}
+
+export async function deleteSnapshot(auth: ApiAuth) {
+  await tabRequest(auth, "DELETE");
 }

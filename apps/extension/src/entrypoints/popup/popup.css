@@ -73,3 +73,20 @@ button:disabled {
   .ok { color: #4ec96a; }
   .error, .error.detail { color: #ff7a7a; }
 }
+
+.popup { width: 338px; overflow-wrap: anywhere; }
+.tabs, fieldset, .sources { display: grid; gap: 8px; min-width: 0; }
+.tabs { margin: 10px 0; }
+fieldset { padding: 0; border: 0; margin: 0; }
+.primary { background: #2354ba; color: white; border: none; padding: 10px; }
+button { border-radius: 6px; border: 1px solid #8887; }
+.row { display: flex; justify-content: space-between; align-items: center; }
+.sources, .links { max-height: 156px; overflow: auto; }
+.sources button { text-align: left; }
+.sources button[aria-pressed=true] { border-color: #5489ed; background: #5489ed22; }
+.links label { display: flex; gap: 6px; padding: 6px 0; align-items: flex-start; }
+.links span { min-width: 0; }
+small { display: block; opacity: .8; margin-top: 3px; }
+.hint { color: inherit; opacity: .82; line-height: 1.5; }
+summary { cursor: pointer; padding: 10px 0; }
+details { border-top: 1px solid #8886; margin-bottom: 6px; }

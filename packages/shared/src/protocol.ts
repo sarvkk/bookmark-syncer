@@ -26,10 +26,11 @@ export const PushResultSchema = z.object({
 
 export type PushResult = z.infer<typeof PushResultSchema>;
 
-export interface PushResponse {
-  results: PushResult[];
-  serverCursor: number;
-}
+export const PushResponseSchema = z.object({
+  results: z.array(PushResultSchema),
+  serverCursor: z.number().int().nonnegative(),
+});
+export type PushResponse = z.infer<typeof PushResponseSchema>;
 
 export const PullQuerySchema = z.object({
   cursor: z.coerce.number().int().nonnegative().default(0),
@@ -38,14 +39,15 @@ export const PullQuerySchema = z.object({
 
 export type PullQuery = z.infer<typeof PullQuerySchema>;
 
-export interface PullResponse {
-  operations: SyncOperation[];
-  cursor: number;
-  hasMore: boolean;
-}
+export const PullResponseSchema = z.object({
+  operations: z.array(SyncOperationSchema),
+  cursor: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+});
+export type PullResponse = z.infer<typeof PullResponseSchema>;
 
 export const DeviceRegistrationSchema = z.object({
-  name: z.string().min(1).max(128),
+  name: z.string().trim().min(1).max(128),
   platform: z.string().min(1).max(64),
 });
 
@@ -100,3 +102,16 @@ export function authHeaders(userId?: string, deviceId?: string, token?: string):
   if (token) headers.authorization = `Bearer ${token}`;
   return headers;
 }
+
+export const PairCodeSchema = z.string().regex(/^[0-9a-f]{64}$/);
+export const PairRequestSchema = DeviceRegistrationSchema.extend({ code: PairCodeSchema });
+export const PairResponseSchema = z.object({
+  userId: z.uuid(),
+  deviceId: z.uuid(),
+  deviceToken: PairCodeSchema,
+});
+export const InvitationSchema = z.object({
+  code: PairCodeSchema,
+  expiresAt: z.number().int().positive(),
+});
+export type Invitation = z.infer<typeof InvitationSchema>;

@@ -361,3 +361,18 @@ describe("multi-device convergence", () => {
     expect(treeLate.get(child)).toEqual(treeEarly.get(child));
   });
 });
+
+test("a folder cannot become its own parent", () => {
+  const id = uid();
+  const tree = treeWith(createFolder(id, "toolbar"));
+  const result = applyOperation(tree, op({ entityId: id, type: "MOVE", payload: { parentId: id, position: 0 } }));
+  expect(result.reason).toBe("cycle");
+  expect(tree.get(id)?.parentId).toBe("toolbar");
+});
+
+test("moving the first sibling to the end leaves dense positions", () => {
+  const [a, b, c] = [uid(), uid(), uid()];
+  const tree = treeWith(createBookmark(a, "toolbar"), createBookmark(b, "toolbar", 1), createBookmark(c, "toolbar", 2));
+  applyOperation(tree, op({ entityId: a, type: "MOVE", payload: { parentId: "toolbar", position: 2 } }));
+  expect(getLiveChildren(tree, "toolbar").map(n => [n.id, n.position])).toEqual([[b, 0], [c, 1], [a, 2]]);
+});

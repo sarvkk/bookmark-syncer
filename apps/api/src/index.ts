@@ -1,6 +1,6 @@
+import { tabRoutes } from "./routes/tabs";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { logger } from "hono/logger";
 import type { AppEnv } from "./env";
 import { rateLimit } from "./rate-limit";
 import { healthRoutes } from "./routes/health";
@@ -11,7 +11,10 @@ import { bookmarkRoutes } from "./routes/bookmarks";
 
 const app = new Hono<AppEnv>();
 
-app.use("*", logger());
+app.use("*", async (c, next) => {
+  c.header("Cache-Control", "no-store");
+  await next();
+});
 app.use(
   "*",
   cors({
@@ -22,6 +25,8 @@ app.use(
 app.use("/auth/*", rateLimit({ windowMs: 60_000, max: 10, keyBy: "auth" }));
 app.use("/sync/*", rateLimit({ windowMs: 60_000, max: 120, keyBy: "sync" }));
 
+app.use("/tabs/*", rateLimit({ windowMs: 60_000, max: 60, keyBy: "tabs" }));
+app.route("/tabs", tabRoutes);
 app.route("/", healthRoutes);
 app.route("/", authRoutes);
 app.route("/", deviceRoutes);
@@ -31,7 +36,6 @@ app.route("/", bookmarkRoutes);
 app.notFound((c) => c.json({ error: "not found" }, 404));
 
 app.onError((err, c) => {
-  console.error("unhandled error:", err);
   const message = err instanceof Error ? err.message : String(err);
   const dbUnavailable =
     message.includes("relation") && message.includes("does not exist") ||

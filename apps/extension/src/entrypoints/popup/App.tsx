@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { browser } from "#imports";
+import { InvitationSchema, type Invitation } from "@syncer/shared";
 import type { StatusResponse } from "../../lib/messages";
+import { Tabs } from "./Tabs";
 
 export function App() {
+  const [name, setName] = useState("");
   const [status, setStatus] = useState<StatusResponse | null>(null);
-  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [invite, setInvite] = useState<Invitation>();
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string>();
 
@@ -20,13 +24,14 @@ export function App() {
   }, [refresh]);
 
   async function onConnect() {
-    if (!email.trim()) return;
+    if (!code.trim() || !name.trim()) return;
     setConnecting(true);
     setConnectError(undefined);
     const response = (await browser.runtime.sendMessage({
       type: "CONNECT",
-      email: email.trim(),
+      code: code.trim(), name: name.trim(),
     })) as StatusResponse | undefined;
+    setCode("");
     setConnecting(false);
     if (response) {
       setStatus(response);
@@ -55,48 +60,73 @@ export function App() {
 
   return (
     <main className="popup">
-      <h1>Bookmark Sync</h1>
+      <h1>Open tabs</h1>
 
       {!status?.connected ? (
         <section className="setup">
-          <label htmlFor="email">Account email</label>
+          <label htmlFor="name">Device name</label>
+          <input id="name" maxLength={128} value={name} placeholder="Helium on Ubuntu"
+            onChange={event => setName(event.target.value)} />
+          <label htmlFor="code">One-time pairing code</label>
           <input
-            id="email"
-            type="email"
-            placeholder="you@example.com"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
+            id="code"
+            type="password" autoComplete="off"
+            placeholder="Paste invitation"
+            value={code}
+            onChange={(event) => setCode(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter") void onConnect();
             }}
           />
-          <button onClick={() => void onConnect()} disabled={connecting || !email.trim()}>
+          <button onClick={() => void onConnect()} disabled={connecting || !code.trim() || !name.trim()}>
             {connecting ? "Connecting…" : "Connect"}
           </button>
           {connectError ? <p className="error detail">{connectError}</p> : null}
-          <p className="hint">Development authentication — no password yet.</p>
+          <p className="hint">Connect merges and uploads this profile’s bookmarks to {status?.apiUrl}.</p>
         </section>
       ) : (
         <>
-          <dl>
-            <dt>Status</dt>
-            <dd className={line.className}>{line.label}</dd>
+          <strong>{status.deviceName}</strong>
+          <p className="hint">{status.apiUrl}</p>
+          <Tabs />
+          <details>
+            <summary>Bookmarks · {line.label} · {status.pendingCount} pending</summary>
+            <dl>
+              <dt>Status</dt>
+              <dd className={line.className}>{line.label}</dd>
 
-            <dt>Device</dt>
-            <dd>{status.deviceName}</dd>
+              <dt>Device</dt>
+              <dd>{status.deviceName}</dd>
 
-            <dt>Last sync</dt>
-            <dd>{formatTime(status.lastSyncAt)}</dd>
+              <dt>Last sync</dt>
+              <dd>{formatTime(status.lastSyncAt)}</dd>
 
-            <dt>Pending</dt>
-            <dd>{status.pendingCount}</dd>
-          </dl>
+              <dt>Pending</dt>
+              <dd>{status.pendingCount}</dd>
+            </dl>
 
-          {status.lastError ? <p className="error detail">{status.lastError}</p> : null}
+            {status.lastError ? <p className="error detail">{status.lastError}</p> : null}
 
-          <button onClick={() => void onSyncNow()} disabled={status.status === "syncing"}>
-            Sync now
-          </button>
+            <button onClick={() => void onSyncNow()} disabled={status.status === "syncing"}>
+              Sync now
+            </button>
+          </details>
+          <button onClick={async () => {
+            setInvite(undefined);
+            setConnectError(undefined);
+            try {
+              setInvite(InvitationSchema.parse(await browser.runtime.sendMessage({ type: "INVITE" })));
+            } catch {
+              setConnectError("Could not create invitation.");
+            }
+          }}>Pair another browser</button>
+          {invite && invite.expiresAt > Date.now() && (
+            <p style={{ overflowWrap: "anywhere", userSelect: "text" }}>
+              Single use until {new Date(invite.expiresAt).toLocaleTimeString()}<br />
+              <code>{invite.code}</code>
+            </p>
+          )}
+          {connectError && <p className="error detail">{connectError}</p>}
         </>
       )}
     </main>

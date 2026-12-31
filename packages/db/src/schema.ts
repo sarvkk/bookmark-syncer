@@ -165,3 +165,10 @@ export type UserRow = typeof users.$inferSelect;
 export type DeviceRow = typeof devices.$inferSelect;
 export type BookmarkRow = typeof bookmarks.$inferSelect;
 export type SyncOperationRow = typeof syncOperations.$inferSelect;
+
+// A device owns exactly one replaceable snapshot. Ownership follows devices.userId.
+export const tabSnapshots = pgTable("tab_snapshots", {
+  deviceId: uuid("device_id").primaryKey().references(() => devices.id, { onDelete: "cascade" }),
+  tabs: jsonb("tabs").notNull(),
+  savedAt: timestamp("saved_at", { withTimezone: true }).notNull().defaultNow(),
+});

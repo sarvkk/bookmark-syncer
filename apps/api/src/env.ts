@@ -1,7 +1,9 @@
 export interface AppEnv {
   Bindings: {
     DATABASE_URL: string;
-    /** Set to "1" to disable the development auth endpoint. */
+    BOOTSTRAP_SECRET?: string;
+    PERSONAL_EMAIL?: string;
+    localDevelopment?: boolean;
     DISABLE_DEV_AUTH?: string;
   };
   Variables: {
