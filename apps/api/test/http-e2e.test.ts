@@ -110,7 +110,6 @@ describe.skipIf(!DATABASE_URL)("api http e2e", () => {
     // --- device 1 creates folder + bookmark, renames bookmark ---
     const folderId = crypto.randomUUID();
     const bmId = crypto.randomUUID();
-    const ts = Date.now();
 
     const push1 = await fetchApp("/sync/push", {
       method: "POST",
@@ -134,21 +133,13 @@ describe.skipIf(!DATABASE_URL)("api http e2e", () => {
     const firstPull = await fetchApp("/sync/pull?cursor=0&limit=1", {
       headers: deviceHeaders(session, browser2),
     });
-    const firstPullBody = (await firstPull.json()) as { operations: Array<{ operationId: string }> };
-    const firstOpId = firstPullBody.operations[0]!.operationId;
+    const firstPullBody = PullResponseSchema.parse(await firstPull.json());
+    const firstOp = firstPullBody.operations[0]!;
     const retry = await fetchApp("/sync/push", {
       method: "POST",
       headers: deviceHeaders(session, browser1),
       body: JSON.stringify({
-        operations: [{
-          operationId: firstOpId,
-          userId: session.userId,
-          deviceId: browser1.deviceId,
-          entityId: folderId,
-          type: "CREATE",
-          payload: { kind: "folder", parentId: "toolbar", title: "Work", position: 0 },
-          timestamp: ts,
-        }],
+        operations: [firstOp],
       }),
     });
     expect(((await retry.json()) as { results: Array<{ status: string }> }).results[0]?.status).toBe("duplicate");
