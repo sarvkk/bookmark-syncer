@@ -9,7 +9,7 @@ import type { StatusResponse } from "../../lib/messages";
 import { getBrowserAdapter } from "../../adapters";
 import { Tabs } from "./Tabs";
 
-export function App() {
+export function App({ layout = "popup" }: { layout?: "popup" | "page" }) {
   const [name, setName] = useState("");
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [code, setCode] = useState("");
@@ -124,10 +124,12 @@ export function App() {
       ? "Set up encryption"
       : status.encryption === "locked"
         ? "Unlock encryption"
-        : "Open tabs";
+        : layout === "page"
+          ? "Choose tabs to open"
+          : "Open tabs";
 
   return (
-    <main className="popup">
+    <main className={layout === "page" ? "page" : "popup"}>
       <h1>{heading}</h1>
 
       {!status?.connected ? (
@@ -225,8 +227,9 @@ export function App() {
             <strong>{status.deviceName}</strong>
             <span className="badge ok">E2EE</span>
           </div>
-          <p className="hint">{status.apiUrl}</p>
-          <Tabs status={status} onStatusChange={setStatus} />
+          {layout === "popup" && <p className="hint">{status.apiUrl}</p>}
+          <Tabs status={status} onStatusChange={setStatus} layout={layout} />
+          {layout === "popup" && <>
           <details>
             <summary>{library} bookmarks · <span className={line.className}>{line.label}</span> · {status.pendingCount} pending</summary>
             <p>Last sync {formatTime(status.lastSyncAt)}</p>
@@ -253,6 +256,7 @@ export function App() {
             </p>
           )}
           {connectError && <p className="error detail">{connectError}</p>}
+          </>}
         </>
       )}
     </main>

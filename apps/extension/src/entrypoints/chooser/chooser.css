@@ -1,0 +1,88 @@
+body {
+  min-width: 0;
+  font-size: 15px;
+}
+
+.page {
+  width: min(1120px, calc(100% - 32px));
+  margin: 0 auto;
+  padding: 28px 0 48px;
+}
+
+.page h1 {
+  font-size: 24px;
+  margin-bottom: 16px;
+}
+
+.page .setup {
+  max-width: 420px;
+}
+
+.page .tabs {
+  margin: 0;
+  gap: 16px;
+}
+
+.page .chooser {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.page .sources,
+.page .links {
+  max-height: none;
+}
+
+.page .sources {
+  display: grid;
+  gap: 8px;
+}
+
+.page .links {
+  display: grid;
+  gap: 2px;
+  padding: 8px 0;
+}
+
+.page .links label {
+  padding: 10px 8px;
+  border-radius: 8px;
+}
+
+.page .links label:hover {
+  background: #8881;
+}
+
+.page .toolbar,
+.page .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+}
+
+.page .search {
+  flex: 1;
+  min-width: 180px;
+}
+
+.page .actions {
+  position: sticky;
+  bottom: 0;
+  padding: 12px 0;
+  background: Canvas;
+}
+
+.page button,
+.page input,
+.page select {
+  font: inherit;
+}
+
+@media (max-width: 760px) {
+  .page .chooser {
+    grid-template-columns: 1fr;
+  }
+}

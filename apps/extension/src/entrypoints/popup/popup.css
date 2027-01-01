@@ -92,6 +92,7 @@ summary { cursor: pointer; padding: 10px 0; }
 details { border-top: 1px solid #8886; margin-bottom: 6px; }
 .badge { font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 999px; border: 1px solid currentColor; }
 .auto-toggle { display: flex; align-items: center; gap: 6px; font-weight: 500; cursor: pointer; }
+.toolbar, .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .day { display: flex; align-items: center; gap: 8px; }
 .day select { flex: 1; min-width: 0; padding: 6px; }
 .summary { margin: 0; }
