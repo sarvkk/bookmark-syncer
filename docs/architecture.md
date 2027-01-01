@@ -193,7 +193,9 @@ Legacy unprefixed hashes and user-bearer endpoints work only in isolated dev mod
 
 ## Manual tab snapshots
 
-The popup calls the same WXT tabs API on Chromium and Firefox. It stages
+The popup saves snapshots. Choosing which saved tabs to open happens on the
+extension page `chooser.html`, which uses the same tabs API and local
+encryption key. The popup calls the same WXT tabs API on Chromium and Firefox. It stages
 one explicit capture in local storage keyed by origin, account and device
 until the upload is acknowledged or the user discards it. Bookmark alarms,
 startup and shutdown never capture or open tabs.

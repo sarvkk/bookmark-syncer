@@ -177,10 +177,10 @@ secret temporarily for recovery. The deployment path here targets Workers.
    click **Save open tabs now** right before rebooting for immediate
    confirmation, or uncheck **Auto-sync open tabs** to pause automatic uploads.
 3. Shut down the source. On the other OS, start the API if running it
-   locally. Open the popup and choose the source name (the list auto-refreshes
-   while the popup is open, or click **Refresh**). The extension decrypts the
-   snapshot locally. Check one page or **Select all**, then **Open selected**.
-   Verify the original tabs stay open. Repeat in reverse and across engines.
+   locally. Open the popup and choose **Choose tabs to open**. That opens a
+   full browser page. Pick a day and snapshot, compare it with the tabs already
+   open, then check pages and click **Open selected**. Verify the original tabs
+   stay open. Repeat in reverse and across engines.
 4. To test offline recovery, disconnect the source from the API and save.
    An unconfirmed manual upload stays in local extension storage. Reconnect and
    **Retry upload** to send that same capture, even if the tabs changed.
