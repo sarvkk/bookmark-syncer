@@ -1,7 +1,12 @@
 import { Hono, type Context } from "hono";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { devices, users } from "@syncer/db";
-import { DevRegisterSchema, PairCodeSchema, PairRequestSchema } from "@syncer/shared";
+import {
+  DevRegisterSchema,
+  EncryptionConfigSchema,
+  PairCodeSchema,
+  PairRequestSchema,
+} from "@syncer/shared";
 import { bearerToken, devEnabled, getDb, randomToken, requireDevice, sha256Hex } from "../auth";
 import type { AppEnv } from "../env";
 
@@ -63,5 +68,69 @@ authRoutes.post("/auth/pair", async (c) => {
       gt(devices.createdAt, sql`clock_timestamp() - interval '5 minutes'`),
     )).returning({ deviceId: devices.id, userId: devices.userId });
   if (!device) return c.json({ error: "invalid or expired invitation" }, 401);
-  return c.json({ ...device, deviceToken, library: platform }, 201);
+  const [user] = await getDb(c)
+    .select({
+      encryptionSalt: users.encryptionSalt,
+      encryptionVerifier: users.encryptionVerifier,
+    })
+    .from(users)
+    .where(eq(users.id, device.userId))
+    .limit(1);
+  return c.json({
+    ...device,
+    deviceToken,
+    library: platform,
+    encryptionSalt: user?.encryptionSalt ?? null,
+    encryptionVerifier: user?.encryptionVerifier ?? null,
+  }, 201);
+});
+
+authRoutes.get("/auth/encryption", requireDevice, async (c) => {
+  const [user] = await getDb(c)
+    .select({
+      encryptionSalt: users.encryptionSalt,
+      encryptionVerifier: users.encryptionVerifier,
+    })
+    .from(users)
+    .where(eq(users.id, c.get("userId")))
+    .limit(1);
+  if (!user) return c.json({ error: "not found" }, 404);
+  return c.json({
+    encryptionSalt: user.encryptionSalt ?? null,
+    encryptionVerifier: user.encryptionVerifier ?? null,
+  });
+});
+
+authRoutes.post("/auth/encryption", requireDevice, async (c) => {
+  const parsed = EncryptionConfigSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: "invalid encryption config" }, 400);
+  const db = getDb(c);
+  const userId = c.get("userId");
+  const { salt, verifier } = parsed.data;
+  const [updated] = await db.update(users)
+    .set({ encryptionSalt: salt, encryptionVerifier: verifier })
+    .where(and(eq(users.id, userId), sql`${users.encryptionVerifier} IS NULL`))
+    .returning({
+      encryptionSalt: users.encryptionSalt,
+      encryptionVerifier: users.encryptionVerifier,
+    });
+  if (updated) {
+    return c.json(updated, 200);
+  }
+  const [existing] = await db
+    .select({
+      encryptionSalt: users.encryptionSalt,
+      encryptionVerifier: users.encryptionVerifier,
+    })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  if (!existing) return c.json({ error: "not found" }, 404);
+  if (
+    existing.encryptionSalt === salt &&
+    JSON.stringify(existing.encryptionVerifier) === JSON.stringify(verifier)
+  ) {
+    return c.json(existing, 200);
+  }
+  return c.json({ error: "encryption already configured" }, 409);
 });

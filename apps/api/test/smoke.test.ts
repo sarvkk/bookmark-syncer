@@ -47,6 +47,10 @@ test("public and unconfigured endpoints fail closed before database access", asy
   expect((await post("bootstrap", { BOOTSTRAP_SECRET: "short", PERSONAL_EMAIL: "a@example.org" })).status).toBe(404);
   expect((await post("invite", {})).status).toBe(401);
   expect((await post("pair", {})).status).toBe(400);
+  expect((await app.request("https://sync.example.org/auth/encryption", {
+    headers: { "cf-connecting-ip": "enc-get" },
+  })).status).toBe(401);
+  expect((await post("encryption", {})).status).toBe(401);
   expect((await app.request("/devices", { headers: { authorization: "Bearer legacy" } })).status).toBe(401);
 });
 

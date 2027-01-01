@@ -4,6 +4,7 @@ import {
   bigserial,
   boolean,
   index,
+  integer,
   jsonb,
   pgEnum,
   pgTable,
@@ -32,6 +33,8 @@ export const users = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     email: text("email").notNull(),
     authTokenHash: text("auth_token_hash").notNull(),
+    encryptionSalt: text("encryption_salt"),
+    encryptionVerifier: jsonb("encryption_verifier"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [uniqueIndex("users_email_unique").on(table.email)],
@@ -78,6 +81,7 @@ export const bookmarks = pgTable(
     kind: entityKind("kind").notNull(),
     title: text("title").notNull().default(""),
     url: text("url"),
+    sealed: jsonb("sealed"),
     rootId: text("root_id"),
     parentId: uuid("parent_id"),
     position: bigint("position", { mode: "number" }).notNull().default(0),
@@ -182,6 +186,21 @@ export type SyncOperationRow = typeof syncOperations.$inferSelect;
 // A device owns exactly one replaceable snapshot. Ownership follows devices.userId.
 export const tabSnapshots = pgTable("tab_snapshots", {
   deviceId: uuid("device_id").primaryKey().references(() => devices.id, { onDelete: "cascade" }),
-  tabs: jsonb("tabs").notNull(),
+  tabs: jsonb("tabs"),
+  sealed: jsonb("sealed"),
+  tabCount: integer("tab_count"),
   savedAt: timestamp("saved_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+// Dated snapshots: the fullest capture per device and UTC hour, pruned on upload.
+export const tabSnapshotHistory = pgTable("tab_snapshot_history", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  deviceId: uuid("device_id").notNull().references(() => devices.id, { onDelete: "cascade" }),
+  hour: integer("hour").notNull(),
+  sealed: jsonb("sealed").notNull(),
+  tabCount: integer("tab_count").notNull(),
+  savedAt: timestamp("saved_at", { withTimezone: true }).notNull(),
+}, (table) => [
+  uniqueIndex("tab_snapshot_history_device_hour_unique").on(table.deviceId, table.hour),
+  index("tab_snapshot_history_device_saved_idx").on(table.deviceId, table.savedAt),
+]);

@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { browser } from "#imports";
-import { InvitationSchema, type Invitation } from "@syncer/shared";
+import {
+  InvitationSchema,
+  MIN_PASSPHRASE_LENGTH,
+  type Invitation,
+} from "@syncer/shared";
 import type { StatusResponse } from "../../lib/messages";
 import { getBrowserAdapter } from "../../adapters";
 import { Tabs } from "./Tabs";
@@ -9,6 +13,8 @@ export function App() {
   const [name, setName] = useState("");
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [code, setCode] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [confirmPassphrase, setConfirmPassphrase] = useState("");
   const [invite, setInvite] = useState<Invitation>();
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string>();
@@ -44,6 +50,56 @@ export function App() {
     }
   }
 
+  async function onSetupEncryption() {
+    if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
+      setConnectError(`Passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters.`);
+      return;
+    }
+    if (passphrase !== confirmPassphrase) {
+      setConnectError("Passphrases do not match.");
+      return;
+    }
+    setConnecting(true);
+    setConnectError(undefined);
+    const response = (await browser.runtime.sendMessage({
+      type: "SETUP_ENCRYPTION",
+      passphrase,
+    })) as StatusResponse | undefined;
+    setConnecting(false);
+    if (response) {
+      setStatus(response);
+      if (response.encryption === "unlocked") {
+        setPassphrase("");
+        setConfirmPassphrase("");
+      } else {
+        setConnectError(response.connectError ?? response.lastError ?? "encryption setup failed");
+      }
+    } else {
+      await refresh();
+    }
+  }
+
+  async function onUnlockEncryption() {
+    if (!passphrase) return;
+    setConnecting(true);
+    setConnectError(undefined);
+    const response = (await browser.runtime.sendMessage({
+      type: "UNLOCK_ENCRYPTION",
+      passphrase,
+    })) as StatusResponse | undefined;
+    setConnecting(false);
+    if (response) {
+      setStatus(response);
+      if (response.encryption === "unlocked") {
+        setPassphrase("");
+      } else {
+        setConnectError(response.connectError ?? response.lastError ?? "unlock failed");
+      }
+    } else {
+      await refresh();
+    }
+  }
+
   async function onSyncNow() {
     const response = await browser.runtime.sendMessage({ type: "SYNC_NOW" });
     setStatus(response as StatusResponse);
@@ -51,6 +107,7 @@ export function App() {
 
   function statusLine(): { label: string; className: string } {
     if (!status?.connected) return { label: "Not connected", className: "muted" };
+    if (status.encryption !== "unlocked") return { label: "Locked", className: "warn" };
     if (status.status === "error") return { label: "Error", className: "error" };
     if (status.lastError && status.status === "idle") return { label: "Offline", className: "warn" };
     if (status.status === "syncing") return { label: "Syncing…", className: "ok" };
@@ -61,9 +118,17 @@ export function App() {
   const library = getBrowserAdapter().id === "firefox" ? "Zen" : "Helium";
   const blocked = status?.legacy && status.pendingCount > 0;
 
+  const heading = !status?.connected
+    ? "Pair this browser"
+    : status.encryption === "setup"
+      ? "Set up encryption"
+      : status.encryption === "locked"
+        ? "Unlock encryption"
+        : "Open tabs";
+
   return (
     <main className="popup">
-      <h1>{status?.connected ? "Open tabs" : "Pair this browser"}</h1>
+      <h1>{heading}</h1>
 
       {!status?.connected ? (
         <section className="setup">
@@ -90,13 +155,78 @@ export function App() {
             {connecting ? "Connecting…" : "Connect"}
           </button>
           {connectError ? <p className="error detail">{connectError}</p> : null}
-          <p className="hint">Connect merges this profile into the {library} bookmark library at {status?.apiUrl}. Tabs transfer manually between browsers.</p>
+          <p className="hint">All bookmarks and tabs are end-to-end encrypted before leaving your browser. Server: {status?.apiUrl}</p>
+        </section>
+      ) : status.encryption === "setup" ? (
+        <section className="setup">
+          <p className="hint">
+            Create a strong passphrase ({MIN_PASSPHRASE_LENGTH}+ characters) to encrypt all bookmarks and open tabs.
+            The server never sees it and <strong>cannot recover your data</strong> if you forget it.
+          </p>
+          <label htmlFor="passphrase">Encryption passphrase</label>
+          <input
+            id="passphrase"
+            type="password"
+            autoComplete="new-password"
+            placeholder={`At least ${MIN_PASSPHRASE_LENGTH} characters`}
+            value={passphrase}
+            onChange={(event) => setPassphrase(event.target.value)}
+          />
+          <label htmlFor="confirm">Confirm passphrase</label>
+          <input
+            id="confirm"
+            type="password"
+            autoComplete="new-password"
+            placeholder="Repeat passphrase"
+            value={confirmPassphrase}
+            onChange={(event) => setConfirmPassphrase(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") void onSetupEncryption();
+            }}
+          />
+          <button
+            className="primary"
+            onClick={() => void onSetupEncryption()}
+            disabled={connecting || passphrase.length < MIN_PASSPHRASE_LENGTH || !confirmPassphrase}
+          >
+            {connecting ? "Deriving key…" : "Enable encryption & sync"}
+          </button>
+          {connectError ? <p className="error detail">{connectError}</p> : null}
+        </section>
+      ) : status.encryption === "locked" ? (
+        <section className="setup">
+          <p className="hint">
+            Enter your account’s encryption passphrase to unlock <strong>{status.deviceName}</strong> and start syncing.
+          </p>
+          <label htmlFor="unlock-passphrase">Encryption passphrase</label>
+          <input
+            id="unlock-passphrase"
+            type="password"
+            autoComplete="current-password"
+            placeholder="Enter passphrase"
+            value={passphrase}
+            onChange={(event) => setPassphrase(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") void onUnlockEncryption();
+            }}
+          />
+          <button
+            className="primary"
+            onClick={() => void onUnlockEncryption()}
+            disabled={connecting || !passphrase}
+          >
+            {connecting ? "Unlocking…" : "Unlock & sync"}
+          </button>
+          {connectError ? <p className="error detail">{connectError}</p> : null}
         </section>
       ) : (
         <>
-          <strong>{status.deviceName}</strong>
+          <div className="row">
+            <strong>{status.deviceName}</strong>
+            <span className="badge ok">E2EE</span>
+          </div>
           <p className="hint">{status.apiUrl}</p>
-          <Tabs />
+          <Tabs status={status} onStatusChange={setStatus} />
           <details>
             <summary>{library} bookmarks · <span className={line.className}>{line.label}</span> · {status.pendingCount} pending</summary>
             <p>Last sync {formatTime(status.lastSyncAt)}</p>

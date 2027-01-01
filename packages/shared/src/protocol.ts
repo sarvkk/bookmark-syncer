@@ -1,16 +1,18 @@
 import { z } from "zod";
+import { EncryptionSaltSchema, SealedVerifierSchema } from "./crypto";
 import {
   MAX_OPERATIONS_PER_PUSH,
   MAX_PULL_LIMIT,
   DEFAULT_PULL_LIMIT,
-  SyncOperationSchema,
+  WireSyncOperationSchema,
   type SyncOperation,
+  type WireSyncOperation,
 } from "./operations";
 
-export type { SyncOperation };
+export type { SyncOperation, WireSyncOperation };
 
 export const PushRequestSchema = z.object({
-  operations: z.array(SyncOperationSchema).min(1).max(MAX_OPERATIONS_PER_PUSH),
+  operations: z.array(WireSyncOperationSchema).min(1).max(MAX_OPERATIONS_PER_PUSH),
 });
 
 export type PushRequest = z.infer<typeof PushRequestSchema>;
@@ -40,7 +42,7 @@ export const PullQuerySchema = z.object({
 export type PullQuery = z.infer<typeof PullQuerySchema>;
 
 export const PullResponseSchema = z.object({
-  operations: z.array(SyncOperationSchema),
+  operations: z.array(WireSyncOperationSchema),
   cursor: z.number().int().nonnegative(),
   hasMore: z.boolean(),
 });
@@ -110,6 +112,8 @@ export const PairResponseSchema = z.object({
   deviceId: z.uuid(),
   deviceToken: PairCodeSchema,
   library: DeviceRegistrationSchema.shape.platform,
+  encryptionSalt: EncryptionSaltSchema.nullable(),
+  encryptionVerifier: SealedVerifierSchema.nullable(),
 });
 export const InvitationSchema = z.object({
   code: PairCodeSchema,

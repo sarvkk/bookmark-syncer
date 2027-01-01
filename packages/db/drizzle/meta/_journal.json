@@ -22,6 +22,20 @@
       "when": 1798761600001,
       "tag": "0002_bookmark_libraries",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798761600002,
+      "tag": "0003_e2ee",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798761600003,
+      "tag": "0004_tab_history",
+      "breakpoints": true
     }
   ]
 }
