@@ -24,9 +24,9 @@ and import selected links into the destination. They become independent copies.
    manually in a fresh profile. Never clear storage or uninstall with pending
    changes. Re-pairing is blocked with pending or deferred bookmark operations.
 3. Stop old API instances and disable old extension builds. Apply migrations
-   through `0002_bookmark_libraries` and upgrade all API instances before
+   through `0004_tab_history` and upgrade all API instances before
    pairing with the new builds. Never run the old API against the upgraded
-   database. It cannot distinguish the new libraries.
+   database. It cannot distinguish the new libraries or encrypted envelopes.
 4. Keep the same personal email. The migration archives existing bookmarks,
    tombstones and operations under `legacy`. It preserves devices, cursors and
    tab snapshots. Old tokens cannot sync bookmarks. Re-pairing issues a new
@@ -164,37 +164,59 @@ secret temporarily for recovery. The deployment path here targets Workers.
 
 ## Transfer tabs across a reboot
 
-1. Pair each installation once. Use the Chromium build for Helium on both
-   systems and the Firefox build for Zen on both. All paired installations
-   can also read each other's snapshots across engines. Pairing merges bookmarks
-   only within the same engine. It does not upload open tabs.
-2. In a clean source profile open `https://example.org/a` and
-   `https://example.org/b` in normal windows. Click **Save open tabs** only
-   if you want to share all eligible tabs with the configured API. Keep
-   the popup open until it reports **Saved** with a server timestamp.
-   Refresh and check the source name and count before switching OS.
+1. Pair each installation once and set up (first device) or enter (subsequent
+   devices) your account’s end-to-end encryption passphrase (12+ characters).
+   Use the Chromium build for Helium on both systems and the Firefox build for
+   Zen on both. All paired installations can read and decrypt each other's
+   snapshots across engines. Pairing merges bookmarks only within the same
+   engine.
+2. **Auto-sync open tabs** is enabled by default. After you open, close, or
+   navigate tabs, the extension waits briefly, encrypts your eligible open tabs
+   in the browser with AES-256-GCM, and updates this installation's snapshot
+   automatically (skipping unchanged snapshots and empty captures). You can also
+   click **Save open tabs now** right before rebooting for immediate
+   confirmation, or uncheck **Auto-sync open tabs** to pause automatic uploads.
 3. Shut down the source. On the other OS, start the API if running it
-   locally. Open the popup and **Refresh**. Choose the source name to
-   preview URLs. Check one page or **Select all**, then **Open selected**.
+   locally. Open the popup and choose the source name (the list auto-refreshes
+   while the popup is open, or click **Refresh**). The extension decrypts the
+   snapshot locally. Check one page or **Select all**, then **Open selected**.
    Verify the original tabs stay open. Repeat in reverse and across engines.
 4. To test offline recovery, disconnect the source from the API and save.
-   An unconfirmed upload stays in local extension storage. Reconnect and
+   An unconfirmed manual upload stays in local extension storage. Reconnect and
    **Retry upload** to send that same capture, even if the tabs changed.
-   **Discard local copy** cancels a retry. A lost reply can mean the API
+   **Discard local copy** cancels a retry. Auto-sync retries automatically on
+   the next alarm cycle when connectivity returns. A lost reply can mean the API
    already stored the snapshot. Refresh to check. The destination cannot
    retrieve a local-only copy while the source is off.
-5. On the source, choose **Delete my snapshot** and confirm. Refresh the
-   destination to verify removal. This leaves opened tabs and bookmarks alone.
+5. On the source, choose **Delete my snapshots** and confirm. This deletes the
+   latest snapshot and its dated history from the API and pauses auto-sync for this device so it is not
+   immediately re-uploaded. This leaves opened tabs and bookmarks alone.
 
-Saving replaces only this installation's snapshot. There are no automatic
-captures, retries or restores. Empty captures leave the previous save intact.
-The extension skips private tabs, internal pages, files, non-HTTP(S) links,
-URLs with embedded login credentials and URLs over 4096 characters. It
-limits titles to 512 characters and rejects uploads over 200 eligible tabs
-or 256 KiB. The API and database can read titles and full URLs, including
-potentially sensitive query strings and fragments. Snapshots persist until
-replaced or deleted. Only links transfer, without cookies, login sessions,
-window layout or form contents.
+### Tab groups, dates and comparison
+
+Snapshots include the name and color of each tab group, encrypted with the tabs.
+**Open selected** puts tabs back in their group, joining an open group with the
+same name and color in that window. Browsers without the tab groups API
+open the same tabs ungrouped. Update every installation together: older builds
+cannot read snapshots that contain groups.
+
+Choose a **Day** to list that day's snapshots from every device. The API keeps
+the fullest capture of each hour for 30 days, so a tab opened and closed between
+captures can be missing. Each link shows **Open now** if this browser has the
+page open, and **Checked** if you opened it from a snapshot here or chose **Mark
+checked**. **Select all new** skips both. Page anchors are ignored when
+comparing; query strings are not. Checked marks are stored as hashes on this
+installation only, limited to the latest 5,000, and do not sync.
+
+Saving replaces only this installation's latest snapshot. Empty captures leave the
+previous save intact. The extension skips private tabs, internal pages, files,
+non-HTTP(S) links, URLs with embedded login credentials and URLs over 4096
+characters. It limits titles to 512 characters and rejects uploads over 200
+eligible tabs or 256 KiB plaintext. Titles and URLs are encrypted client-side
+with AES-256-GCM before upload; the API and database store only ciphertext and
+metadata (`deviceId`, `count`, `savedAt`). The latest snapshot persists until
+replaced or deleted; dated history expires after 30 days. Only links transfer, without cookies, login sessions, window layout
+or form contents.
 
 ## Bookmark smoke test
 
@@ -216,13 +238,21 @@ window layout or form contents.
 
 ## Boundaries and limitations
 
-The extension sends titles, URLs, folder structure, order, operation history
-and device metadata to the configured API. The operator and database can
-read them, including deleted history. There is no end-to-end encryption.
-Protect backups and disable request-body and authorization logging. Never
-put secrets in build variables, URLs, screenshots, source control or chat.
-The extension stores a reusable device bearer in local profile storage.
-Anyone with that bearer and its IDs can sync and invite more devices.
+Bookmark titles, bookmark URLs, tab titles, and tab URLs are encrypted
+client-side with AES-256-GCM (using a key derived from your passphrase via
+PBKDF2-SHA256, 600,000 iterations, random 16-byte salt, and AAD bound to user,
+library/device, entity, and operation type). The API and database never receive
+the passphrase or encryption key and cannot read bookmark/tab titles or URLs.
+Structural metadata remains visible to the server: account email, device names,
+library (`chromium`/`firefox`), bookmark kind/order/parent UUIDs, operation
+timestamps/types, and tab counts/snapshot timestamps. If you forget your
+encryption passphrase, encrypted data cannot be recovered.
+
+The extension stores the derived encryption key and reusable device bearer in
+local profile storage. Anyone with access to your browser profile storage can
+decrypt your synced data and invite more devices. Protect backups and disable
+request-body and authorization logging. Never put secrets in build variables,
+URLs, screenshots, source control or chat.
 The database stores SHA-256 digests of random credentials. To revoke a
 compromised device, invalidate its token hash in PostgreSQL using
 `UPDATE devices SET token_hash = 'revoked:' || id::text WHERE id = '<device UUID>';`

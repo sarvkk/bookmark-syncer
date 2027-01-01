@@ -9,8 +9,10 @@ import {
 } from "@syncer/db";
 import {
   isRootId,
+  isSealedPayload,
   type PushResult,
   type SyncOperation,
+  type WireSyncOperation,
 } from "@syncer/shared";
 import {
   applyOperation,
@@ -144,7 +146,7 @@ async function loadSubtree(
 async function buildState(
   db: Database,
   scope: Scope,
-  op: SyncOperation,
+  op: WireSyncOperation,
 ): Promise<LoadedState> {
   const state: LoadedState = {
     tree: createEmptyTree(),
@@ -194,7 +196,7 @@ export interface PushOutcome {
 export async function processPush(
   db: PushDatabase,
   ctx: Scope & { deviceId: string },
-  operations: SyncOperation[],
+  operations: WireSyncOperation[],
 ): Promise<PushOutcome> {
   return db.transaction(async tx => {
     await tx.select({ id: users.id }).from(users).where(eq(users.id, ctx.userId)).for("update");
@@ -205,7 +207,7 @@ export async function processPush(
 async function applyBatch(
   db: Database,
   ctx: Scope & { deviceId: string },
-  operations: SyncOperation[],
+  operations: WireSyncOperation[],
 ): Promise<PushOutcome> {
   const results: PushResult[] = [];
 
@@ -259,7 +261,7 @@ async function applyBatch(
 async function retryOrReject(
   db: Database,
   scope: Scope,
-  op: SyncOperation,
+  op: WireSyncOperation,
   reason: string,
 ): Promise<PushResult> {
   const [retry] = await db.select({ claimsEntity: syncOperations.claimsEntity }).from(syncOperations)
@@ -282,7 +284,7 @@ async function retryOrReject(
 async function validateOwnershipAndParents(
   db: Database,
   scope: Scope,
-  op: SyncOperation,
+  op: WireSyncOperation,
 ): Promise<string | { claimsEntity: boolean }> {
   // Check global UUID ownership even for CREATE and delete-before-create.
   const [owner] = await db.select({ userId: bookmarks.userId, library: bookmarks.library })
@@ -302,17 +304,50 @@ async function validateOwnershipAndParents(
   return { claimsEntity: !owner };
 }
 
+function toStructuralOp(op: WireSyncOperation): SyncOperation {
+  if (op.type === "CREATE" && isSealedPayload(op.payload)) {
+    return {
+      operationId: op.operationId,
+      userId: op.userId,
+      deviceId: op.deviceId,
+      entityId: op.entityId,
+      timestamp: op.timestamp,
+      type: "CREATE",
+      payload: {
+        kind: op.payload.kind,
+        parentId: op.payload.parentId,
+        position: op.payload.position,
+        title: "",
+        ...(op.payload.kind === "bookmark" ? { url: "https://encrypted.invalid/" } : {}),
+      },
+    };
+  }
+  if (op.type === "UPDATE" && isSealedPayload(op.payload)) {
+    return {
+      operationId: op.operationId,
+      userId: op.userId,
+      deviceId: op.deviceId,
+      entityId: op.entityId,
+      timestamp: op.timestamp,
+      type: "UPDATE",
+      payload: { title: "" },
+    };
+  }
+  return op as SyncOperation;
+}
+
 async function applyToCanonical(
   db: Database,
   scope: Scope,
-  op: SyncOperation,
+  op: WireSyncOperation,
 ): Promise<void> {
   const state = await buildState(db, scope, op);
 
   const preDeleteSubtree =
     op.type === "DELETE" ? collectSubtreeIds(state.tree, op.entityId) : [];
 
-  const result = applyOperation(state.tree, op);
+  const sealed = isSealedPayload(op.payload) ? op.payload.sealed : undefined;
+  const result = applyOperation(state.tree, toStructuralOp(op));
   if (result.status === "deferred") {
     throw new Error(`canonical apply deferred unexpectedly: ${result.reason}`);
   }
@@ -349,8 +384,9 @@ async function applyToCanonical(
             userId: scope.userId,
             library: scope.library,
             kind: node.kind,
-            title: node.title,
-            url: node.url,
+            title: sealed ? "" : node.title,
+            url: sealed ? null : node.url,
+            sealed: sealed ?? null,
             rootId,
             parentId: rootId === null ? node.parentId : null,
             position: node.position,
@@ -361,7 +397,11 @@ async function applyToCanonical(
       case "update": {
         await db
           .update(bookmarks)
-          .set({ title: effect.title, url: effect.url, updatedAt: now })
+          .set(
+            sealed
+              ? { title: "", url: null, sealed, updatedAt: now }
+              : { title: effect.title, url: effect.url, updatedAt: now },
+          )
           .where(and(eq(bookmarks.id, effect.nodeId), inLibrary(scope)));
         break;
       }

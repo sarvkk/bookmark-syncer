@@ -1,5 +1,13 @@
 import {
-  TabReceiptSchema, TabSourcesSchema, TabSnapshotSchema, type TabUpload,
+  EncryptionStatusSchema,
+  EncryptedTabSnapshotSchema,
+  TabHistorySchema,
+  TabReceiptSchema,
+  TabSnapshotResponseSchema,
+  TabSourcesSchema,
+  type EncryptedTabUpload,
+  type EncryptionConfig,
+  type EncryptionStatus,
   authHeaders,
   InvitationSchema,
   PairCodeSchema,
@@ -8,7 +16,7 @@ import {
   PushResponseSchema,
   type PullResponse,
   type PushResponse,
-  type SyncOperation,
+  type WireSyncOperation,
 } from "@syncer/shared";
 
 export interface ApiAuth {
@@ -63,6 +71,20 @@ export async function pairDevice(apiUrl: string, code: string, name: string, pla
   }));
 }
 
+export async function getEncryption(auth: ApiAuth): Promise<EncryptionStatus> {
+  requireDeviceAuth(auth);
+  return EncryptionStatusSchema.parse(await request(`${auth.apiUrl}/auth/encryption`, {
+    method: "GET", auth,
+  }));
+}
+
+export async function setupEncryptionConfig(auth: ApiAuth, config: EncryptionConfig): Promise<EncryptionStatus> {
+  requireDeviceAuth(auth);
+  return EncryptionStatusSchema.parse(await request(`${auth.apiUrl}/auth/encryption`, {
+    method: "POST", auth, body: JSON.stringify(config),
+  }));
+}
+
 export async function inviteDevice(auth: ApiAuth) {
   requireDeviceAuth(auth);
   return InvitationSchema.parse(await request(`${auth.apiUrl}/auth/invite`, {
@@ -70,7 +92,7 @@ export async function inviteDevice(auth: ApiAuth) {
   }));
 }
 
-export async function pushOperations(auth: ApiAuth, operations: SyncOperation[]): Promise<PushResponse> {
+export async function pushOperations(auth: ApiAuth, operations: WireSyncOperation[]): Promise<PushResponse> {
   requireDeviceAuth(auth);
   return PushResponseSchema.parse(await request(`${auth.apiUrl}/sync/push`, {
     method: "POST",
@@ -92,14 +114,14 @@ export async function pullOperations(auth: ApiAuth, cursor: number, limit: numbe
   return page;
 }
 
-function tabRequest(auth: ApiAuth, method: string, path = "", upload?: TabUpload) {
+function tabRequest(auth: ApiAuth, method: string, path = "", upload?: EncryptedTabUpload) {
   requireDeviceAuth(auth);
   return request(auth.apiUrl + "/tabs" + path, {
     method, auth, body: upload && JSON.stringify(upload), signal: AbortSignal.timeout(15000),
   });
 }
 
-export async function uploadTabs(auth: ApiAuth, upload: TabUpload) {
+export async function uploadTabs(auth: ApiAuth, upload: EncryptedTabUpload) {
   const receipt = TabReceiptSchema.parse(await tabRequest(auth, "POST", "", upload));
   if (receipt.deviceId !== auth.deviceId) throw new Error("Wrong device");
   return receipt.savedAt;
@@ -110,7 +132,17 @@ export async function listSources(auth: ApiAuth) {
 }
 
 export async function readSnapshot(auth: ApiAuth, source: string) {
-  const data = TabSnapshotSchema.parse(await tabRequest(auth, "GET", "/" + source));
+  const data = TabSnapshotResponseSchema.parse(await tabRequest(auth, "GET", "/" + source));
+  if (data.deviceId !== source) throw new Error("Wrong source");
+  return data;
+}
+
+export async function listHistory(auth: ApiAuth) {
+  return TabHistorySchema.parse(await tabRequest(auth, "GET", "/history"));
+}
+
+export async function readHistory(auth: ApiAuth, id: string, source: string) {
+  const data = EncryptedTabSnapshotSchema.parse(await tabRequest(auth, "GET", "/history/" + id));
   if (data.deviceId !== source) throw new Error("Wrong source");
   return data;
 }

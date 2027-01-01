@@ -1,10 +1,38 @@
 import { buildMirrorTree } from "./tree-mirror";
-import { pullOperations, pushOperations, pairDevice, ApiError } from "./api-client";
+import {
+  pullOperations,
+  pushOperations,
+  pairDevice,
+  getEncryption,
+  setupEncryptionConfig,
+  ApiError,
+} from "./api-client";
 import { mergeLiveTree, adoptExistingBookmarks, applyRemoteOperation } from "./applier";
 import { getBrowserAdapter } from "../adapters";
 import { serialize, resetAppliedTracking } from "./loop-guard";
-import { hasPendingTabs, loadState, defaultState, DEFAULT_API_URL, connected, saveState, updateState, type SyncState } from "./storage";
+import {
+  hasPendingTabs,
+  loadState,
+  defaultState,
+  DEFAULT_API_URL,
+  connected,
+  unlocked,
+  saveState,
+  updateState,
+  type SyncState,
+} from "./storage";
 import { applyOperation, createEmptyTree } from "@syncer/sync";
+import {
+  MIN_PASSPHRASE_LENGTH,
+  createKeyVerifier,
+  deriveEncryptionKey,
+  exportEncryptionKey,
+  generateSalt,
+  importEncryptionKey,
+  sealOperation,
+  unsealOperation,
+  verifyEncryptionKey,
+} from "@syncer/shared";
 
 const PULL_PAGE_LIMIT = 200;
 const PULL_PAGE_SAFETY = 25;
@@ -26,12 +54,14 @@ export interface CycleOptions {
 
 const BACKOFF_MS = 90_000;
 
-async function initialMerge(state: SyncState): Promise<void> {
+async function initialMerge(state: SyncState, key: CryptoKey): Promise<void> {
   const tree = createEmptyTree();
+  const ctx = { userId: state.userId!, library: state.library! };
   let cursor = 0;
   for (;;) {
     const page = await pullOperations(state, cursor, PULL_PAGE_LIMIT);
-    for (const op of page.operations) {
+    for (const wireOp of page.operations) {
+      const op = await unsealOperation(key, ctx, wireOp);
       if (op.userId !== state.userId || applyOperation(tree, op).status === "deferred") {
         throw new Error("Incomplete remote history");
       }
@@ -80,16 +110,21 @@ async function cycle(options: CycleOptions): Promise<CycleResult> {
     if (!connected(initialState)) {
       return { ok: false, error: "not configured", pushed: 0, pulled: 0 };
     }
+    if (!unlocked(initialState)) {
+      return { ok: false, error: "encryption locked", pushed: 0, pulled: 0 };
+    }
+
+    const key = await importEncryptionKey(initialState.encryptionKey!);
 
     await updateState((current) => {
       current.status = "syncing";
       current.lastError = undefined;
     });
 
-    if (initialState.merging) await initialMerge(initialState);
-    pushed = await pushPending();
+    if (initialState.merging) await initialMerge(initialState, key);
+    pushed = await pushPending(key);
 
-    pulled = await pullAndApply();
+    pulled = await pullAndApply(key);
     const rejected = (await loadState()).rejectedOps.length;
     const error = rejected ? `${rejected} rejected changes kept locally. Review and back up your bookmarks.` : undefined;
     await updateState((current) => {
@@ -112,13 +147,31 @@ async function cycle(options: CycleOptions): Promise<CycleResult> {
 }
 
 /** Only locally authored operations belong on push. */
-async function pushPending(): Promise<number> {
+async function pushPending(key: CryptoKey): Promise<number> {
   let totalPushed = 0;
 
   while (true) {
     const state = await loadState();
     const batch = state.pendingOps.slice(0, PUSH_BATCH);
     if (batch.length === 0) break;
+
+    const ctx = { userId: state.userId!, library: state.library! };
+    state.pendingSealedOps = state.pendingSealedOps ?? {};
+    const sealedBatch = [];
+    let sealedNew = false;
+    for (const op of batch) {
+      let wireOp = state.pendingSealedOps[op.operationId];
+      if (!wireOp) {
+        wireOp = await sealOperation(key, ctx, op);
+        state.pendingSealedOps[op.operationId] = wireOp;
+        sealedNew = true;
+      }
+      sealedBatch.push(wireOp);
+    }
+    // Persist ciphertext before sending so retries reuse the exact IV/payload.
+    if (sealedNew) {
+      await saveState(state);
+    }
 
     const response = await pushOperations(
       {
@@ -127,7 +180,7 @@ async function pushPending(): Promise<number> {
         deviceId: state.deviceId!,
         deviceToken: state.deviceToken!,
       },
-      batch,
+      sealedBatch,
     );
     const expected = new Set(batch.map(op => op.operationId));
     if (response.results.some(result => !expected.delete(result.operationId)) || expected.size) {
@@ -137,6 +190,9 @@ async function pushPending(): Promise<number> {
     // without blocking subsequent batches or the pull phase.
     const rejected = new Set(response.results.filter(r => r.status === "rejected").map(r => r.operationId));
     state.rejectedOps.push(...batch.filter(op => rejected.has(op.operationId)));
+    for (const op of batch) {
+      delete state.pendingSealedOps[op.operationId];
+    }
     state.pendingOps = state.pendingOps.slice(batch.length);
     totalPushed += batch.length - rejected.size;
     await saveState(state);
@@ -145,7 +201,7 @@ async function pushPending(): Promise<number> {
   return totalPushed;
 }
 
-async function pullAndApply(): Promise<number> {
+async function pullAndApply(key: CryptoKey): Promise<number> {
   await drainDeferred();
   let cursorState = await loadState();
   let cursor = cursorState.lastCursor;
@@ -165,9 +221,14 @@ async function pullAndApply(): Promise<number> {
 
     const state = await loadState();
     if (!response.operations.length) break;
+    const ctx = { userId: state.userId!, library: state.library! };
+    const plainOps = [];
+    for (const wireOp of response.operations) {
+      plainOps.push(await unsealOperation(key, ctx, wireOp));
+    }
     // Checkpoint the cursor with the entire ordered page. A browser failure
     // leaves the failed operation and its successors together across restarts.
-    state.deferredOps = response.operations.map(operation => ({ operation, attempts: 0 }));
+    state.deferredOps = plainOps.map(operation => ({ operation, attempts: 0 }));
     state.lastCursor = cursor = response.cursor;
     await saveState(state);
     await drainDeferred();
@@ -230,7 +291,96 @@ export function connectAccount(code: string, deviceName: string): Promise<Connec
       }
       // Legacy cursors, mappings and tombstones belong to the mixed log.
       await saveState({
-        ...defaultState(), ...credentials, deviceName, paired: true, merging: true,
+        ...defaultState(),
+        apiUrl: DEFAULT_API_URL,
+        userId: credentials.userId,
+        deviceId: credentials.deviceId,
+        deviceToken: credentials.deviceToken,
+        library: credentials.library,
+        encryptionSalt: credentials.encryptionSalt ?? undefined,
+        encryptionVerifier: credentials.encryptionVerifier ?? undefined,
+        deviceName,
+        paired: true,
+        merging: true,
+        autoSyncTabs: true,
+      });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+}
+
+export function setupEncryption(passphrase: string): Promise<ConnectResult> {
+  return serialize(async () => {
+    try {
+      if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
+        throw new Error(`Passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters.`);
+      }
+      const state = await loadState();
+      if (!connected(state)) throw new Error("Not paired.");
+      const remote = await getEncryption(state);
+      if (remote.encryptionSalt && remote.encryptionVerifier) {
+        await updateState((current) => {
+          current.encryptionSalt = remote.encryptionSalt!;
+          current.encryptionVerifier = remote.encryptionVerifier!;
+        });
+        return {
+          ok: false,
+          error: "Encryption is already set up on another device. Enter that passphrase to unlock.",
+        };
+      }
+      const salt = generateSalt();
+      const key = await deriveEncryptionKey(passphrase, salt);
+      const verifier = await createKeyVerifier(key, state.userId!);
+      const stored = await setupEncryptionConfig(state, { salt, verifier });
+      if (stored.encryptionSalt !== salt || JSON.stringify(stored.encryptionVerifier) !== JSON.stringify(verifier)) {
+        await updateState((current) => {
+          current.encryptionSalt = stored.encryptionSalt ?? undefined;
+          current.encryptionVerifier = stored.encryptionVerifier ?? undefined;
+        });
+        return { ok: false, error: "Encryption was configured on another device. Enter that passphrase to unlock." };
+      }
+      const exported = await exportEncryptionKey(key);
+      await updateState((current) => {
+        current.encryptionSalt = salt;
+        current.encryptionVerifier = verifier;
+        current.encryptionKey = exported;
+      });
+      return await cycle({ force: true });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+}
+
+export function unlockEncryption(passphrase: string): Promise<ConnectResult> {
+  return serialize(async () => {
+    try {
+      if (!passphrase) throw new Error("Enter your encryption passphrase.");
+      const state = await loadState();
+      if (!connected(state)) throw new Error("Not paired.");
+      let salt = state.encryptionSalt;
+      let verifier = state.encryptionVerifier;
+      if (!salt || !verifier) {
+        const remote = await getEncryption(state);
+        if (!remote.encryptionSalt || !remote.encryptionVerifier) {
+          throw new Error("Encryption is not configured yet.");
+        }
+        salt = remote.encryptionSalt;
+        verifier = remote.encryptionVerifier;
+        await updateState((current) => {
+          current.encryptionSalt = salt;
+          current.encryptionVerifier = verifier;
+        });
+      }
+      const key = await deriveEncryptionKey(passphrase, salt);
+      if (!(await verifyEncryptionKey(key, state.userId!, verifier))) {
+        return { ok: false, error: "Incorrect passphrase." };
+      }
+      const exported = await exportEncryptionKey(key);
+      await updateState((current) => {
+        current.encryptionKey = exported;
       });
       return await cycle({ force: true });
     } catch (error) {

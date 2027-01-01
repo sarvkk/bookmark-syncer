@@ -1,15 +1,16 @@
 import { Hono } from "hono";
 import { and, asc, eq, gt } from "drizzle-orm";
-import { syncCursors, syncOperations, withPushDatabase } from "@syncer/db";
+import { syncCursors, syncOperations, users, withPushDatabase } from "@syncer/db";
 import {
+  EncryptedSyncOperationSchema,
   PullQuerySchema,
   PushRequestSchema,
-  SyncOperationSchema,
+  WireSyncOperationSchema,
   type PullResponse,
   type PushResponse,
-  type SyncOperation,
+  type WireSyncOperation,
 } from "@syncer/shared";
-import { requireDevice, getDb } from "../auth";
+import { devEnabled, requireDevice, getDb } from "../auth";
 import type { AppEnv } from "../env";
 import { inLog, processPush } from "../sync-service";
 
@@ -26,11 +27,28 @@ syncRoutes.post("/sync/push", async (c) => {
     return c.json({ error: "invalid operations", details: parsed.error.flatten() }, 400);
   }
 
+  let operations: WireSyncOperation[] = parsed.data.operations;
+  if (!devEnabled(c)) {
+    const [owner] = await getDb(c)
+      .select({ encryptionVerifier: users.encryptionVerifier })
+      .from(users)
+      .where(eq(users.id, c.get("userId")))
+      .limit(1);
+    if (!owner?.encryptionVerifier) {
+      return c.json({ error: "encryption setup required" }, 409);
+    }
+    const encrypted = EncryptedSyncOperationSchema.array().safeParse(operations);
+    if (!encrypted.success) {
+      return c.json({ error: "encrypted operations required" }, 400);
+    }
+    operations = encrypted.data;
+  }
+
   const outcome = await withPushDatabase(c.env.DATABASE_URL, getDb(c), db => processPush(db, {
     library,
     userId: c.get("userId"),
     deviceId: c.get("deviceId"),
-  }, parsed.data.operations));
+  }, operations));
 
   const response: PushResponse = {
     results: outcome.results,
@@ -68,18 +86,18 @@ syncRoutes.get("/sync/pull", async (c) => {
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
 
-  const operations: SyncOperation[] = [];
+  const operations: WireSyncOperation[] = [];
   for (const row of page) {
     const candidate = {
       operationId: row.operationId,
       userId: row.userId,
       deviceId: row.deviceId,
       entityId: row.entityId,
-      type: row.type as SyncOperation["type"],
+      type: row.type as WireSyncOperation["type"],
       payload: row.payload,
       timestamp: Number(row.clientTimestamp),
     };
-    const validated = SyncOperationSchema.safeParse(candidate);
+    const validated = WireSyncOperationSchema.safeParse(candidate);
     if (!validated.success) return c.json({ error: "invalid stored operation" }, 500);
     operations.push(validated.data);
   }

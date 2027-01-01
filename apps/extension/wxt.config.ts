@@ -20,7 +20,7 @@ export default defineConfig({
   manifest: ({ browser }) => ({
     name: "Bookmark Sync",
     description: "Save open tabs across installations and sync bookmarks.",
-    permissions: ["tabs", "bookmarks", "storage", "alarms"],
+    permissions: ["tabs", "tabGroups", "bookmarks", "storage", "alarms"],
     host_permissions: [`${api.origin}/*`],
     ...(browser === "firefox"
       ? {

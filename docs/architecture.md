@@ -198,12 +198,17 @@ one explicit capture in local storage keyed by origin, account and device
 until the upload is acknowledged or the user discards it. Bookmark alarms,
 startup and shutdown never capture or open tabs.
 
-Paired device authentication protects all four routes. Development tokens
+Paired device authentication protects all tab routes. Development tokens
 cannot access snapshots. The API rate limit is 60 requests per IP per minute
 per isolate. `POST /tabs` accepts only a bounded nonempty array under
 `tabs` and upserts by authenticated device ID with a database timestamp.
-The last successful write replaces the previous snapshot. `GET /tabs`
+The last successful write replaces the previous snapshot. It also upserts
+`tab_snapshot_history`, which keeps the fullest capture per device and UTC hour
+(the newest wins a tie) and drops that device's entries after 30 days.
+`GET /tabs/history` lists dated metadata and `GET /tabs/history/:id` returns one
+encrypted snapshot, with the same ownership check. Clients group entries by
+local calendar day. `GET /tabs`
 lists metadata for the account's 100 most recent sources. `GET /tabs/:source`
 checks ownership through the devices table before returning URLs and titles.
-`DELETE /tabs` removes only the caller's snapshot. No bookmark operations
+`DELETE /tabs` removes only the caller's snapshot and history. No bookmark operations
 or cursors are involved.
